@@ -94,7 +94,12 @@ describe('ApplicationsService', () => {
         id: 'plan-1',
         mentorId: 'mentor-prof-1',
         isActive: true,
-        mentor: { isVerified: true, onboardingStatus: 'COMPLETE' },
+        mentor: {
+          userId: 'mentor-user-1',
+          isVerified: true,
+          onboardingStatus: 'COMPLETE',
+          user: { id: 'mentor-user-1', isActive: true },
+        },
       });
 
       prisma.mentorshipApplication.findFirst.mockResolvedValue({
@@ -112,9 +117,15 @@ describe('ApplicationsService', () => {
         id: 'plan-1',
         mentorId: 'mentor-prof-1',
         isActive: true,
-        mentor: { isVerified: true, onboardingStatus: 'COMPLETE' },
+        mentor: {
+          userId: 'mentor-user-1',
+          isVerified: true,
+          onboardingStatus: 'COMPLETE',
+          user: { id: 'mentor-user-1', isActive: true },
+        },
       });
       prisma.mentorshipApplication.findFirst.mockResolvedValue(null);
+      prisma.mentorship.findFirst.mockResolvedValue(null);
       prisma.mentorshipApplication.create.mockResolvedValue({
         id: 'app-1',
         menteeId: 'mentee-1',
@@ -195,7 +206,8 @@ describe('ApplicationsService', () => {
       prisma.$transaction.mockImplementation(async (callback: any) => {
         return callback({
           mentorshipApplication: {
-            update: jest.fn().mockResolvedValue({
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            findUniqueOrThrow: jest.fn().mockResolvedValue({
               id: 'app-1',
               status: MentorshipApplicationStatus.ACCEPTED,
             }),
@@ -229,9 +241,16 @@ describe('ApplicationsService', () => {
         menteeId: 'mentee-1',
         status: MentorshipApplicationStatus.PENDING,
       });
-      prisma.mentorshipApplication.update.mockResolvedValue({
-        id: 'app-1',
-        status: MentorshipApplicationStatus.WITHDRAWN,
+      prisma.$transaction.mockImplementation(async (callback: any) => {
+        return callback({
+          mentorshipApplication: {
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            findUniqueOrThrow: jest.fn().mockResolvedValue({
+              id: 'app-1',
+              status: MentorshipApplicationStatus.WITHDRAWN,
+            }),
+          },
+        });
       });
 
       const result = await service.withdrawApplication('mentee-1', 'app-1');

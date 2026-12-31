@@ -4,6 +4,7 @@ import {
   Post,
   Delete,
   Param,
+  ParseUUIDPipe,
   Body,
   UseGuards,
 } from '@nestjs/common';
@@ -79,7 +80,10 @@ export class BlackoutsController {
   @ApiBearerAuth('access-token')
   @ApiResponse({ status: 200, description: 'Blackout date deleted' })
   @ApiResponse({ status: 404, description: 'Blackout date not found' })
-  remove(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string) {
+  remove(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     return this.blackoutDatesService.remove(user.userId, id);
   }
 }

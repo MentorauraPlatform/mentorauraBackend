@@ -30,16 +30,18 @@ CREATE TYPE "public"."PaymentStatus" AS ENUM ('PENDING', 'PROCESSING', 'SUCCESS'
 CREATE TYPE "public"."PaymentMethod" AS ENUM ('MTN_MOMO', 'ORANGE_MONEY', 'CARD', 'BANK');
 
 -- DropForeignKey
-ALTER TABLE "public"."skills" DROP CONSTRAINT "skills_mentee_profile_id_fkey";
+ALTER TABLE "public"."skills" DROP CONSTRAINT IF EXISTS "skills_mentee_profile_id_fkey";
 
 -- DropForeignKey
-ALTER TABLE "public"."skills" DROP CONSTRAINT "skills_mentor_profile_id_fkey";
+ALTER TABLE "public"."skills" DROP CONSTRAINT IF EXISTS "skills_mentor_profile_id_fkey";
 
 -- DropIndex
-DROP INDEX "public"."idx_skills_mentee_profile";
+DROP INDEX IF EXISTS "public"."idx_skills_mentee_profile";
+DROP INDEX IF EXISTS "public"."idx_skills_mentee_profile_id";
 
 -- DropIndex
-DROP INDEX "public"."idx_skills_mentor_profile";
+DROP INDEX IF EXISTS "public"."idx_skills_mentor_profile";
+DROP INDEX IF EXISTS "public"."idx_skills_mentor_profile_id";
 
 -- AlterTable
 ALTER TABLE "public"."mentor_profiles" ADD COLUMN     "areas_of_expertise" TEXT[] DEFAULT ARRAY[]::TEXT[],

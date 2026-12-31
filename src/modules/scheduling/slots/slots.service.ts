@@ -51,19 +51,63 @@ function assertValidTimezone(timezone: string): void {
   }
 }
 
-function getTimezoneOffsetMinutes(timezone: string, date: Date): number {
-  assertValidTimezone(timezone);
-  const utcDate = new Date(date.toLocaleString('en-US', { timeZone: 'UTC' }));
-  const tzDate = new Date(date.toLocaleString('en-US', { timeZone: timezone }));
-  return (tzDate.getTime() - utcDate.getTime()) / (60 * 1000);
+function getZonedDateParts(date: Date, timezone: string) {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+    weekday: 'long',
+  });
+  const parts = formatter.formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  return {
+    year: Number(get('year')),
+    month: Number(get('month')),
+    day: Number(get('day')),
+    hour: Number(get('hour')) % 24,
+    minute: Number(get('minute')),
+    second: Number(get('second')),
+    weekday: get('weekday').toLowerCase(),
+  };
 }
 
-function toUtcMinutes(
-  localHour: number,
-  localMinute: number,
-  offsetMinutes: number,
-): number {
-  return localHour * 60 + localMinute - offsetMinutes;
+/**
+ * Converts a local wall-clock (year, month, day, hour, minute) in an IANA timezone
+ * into its exact UTC Date, accurately handling DST transitions.
+ */
+function zonedDateTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timezone: string,
+): Date {
+  const targetUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  let guessMs = targetUtcMs;
+
+  for (let i = 0; i < 3; i++) {
+    const p = getZonedDateParts(new Date(guessMs), timezone);
+    const renderedAsUtcMs = Date.UTC(
+      p.year,
+      p.month - 1,
+      p.day,
+      p.hour,
+      p.minute,
+      p.second,
+      0,
+    );
+    const diffMs = targetUtcMs - renderedAsUtcMs;
+    if (diffMs === 0) break;
+    guessMs += diffMs;
+  }
+
+  return new Date(guessMs);
 }
 
 @Injectable()
@@ -92,6 +136,7 @@ export class SlotsService {
         availability: true,
         onboardingStatus: true,
         isVerified: true,
+        user: { select: { isActive: true } },
       },
     });
 
@@ -99,7 +144,11 @@ export class SlotsService {
       throw new NotFoundException('Mentor not found');
     }
 
-    if (!mentor.isVerified || mentor.onboardingStatus !== 'COMPLETE') {
+    if (
+      !mentor.isVerified ||
+      mentor.onboardingStatus !== 'COMPLETE' ||
+      !mentor.user?.isActive
+    ) {
       throw new BadRequestException('Mentor is not available for booking');
     }
 
@@ -116,8 +165,11 @@ export class SlotsService {
     }
 
     assertValidTimezone(timezone);
+    const rawTz = (rawAvailability as AvailabilityFormatB).timezone;
     const mentorTimezone =
-      (rawAvailability as AvailabilityFormatB).timezone || timezone;
+      typeof rawTz === 'string' && rawTz.trim().length > 0
+        ? rawTz.trim()
+        : 'UTC';
     assertValidTimezone(mentorTimezone);
 
     const fromDate = new Date(from);
@@ -139,86 +191,109 @@ export class SlotsService {
 
     const durationMs = 60 * 60 * 1000;
     const slots: Slot[] = [];
-    const current = new Date(fromDate);
-    current.setUTCHours(0, 0, 0, 0);
-
+    const seenUtc = new Set<string>();
     const earliestBookable = new Date(Date.now() + 2 * 60 * 60 * 1000); // 2 hours minimum advance notice
 
-    while (current <= toDate) {
-      const dayName = current
-        .toLocaleDateString('en-US', {
-          weekday: 'long',
-          timeZone: mentorTimezone,
-        })
-        .toLowerCase();
+    // Iterate calendar dates in mentorTimezone from start local date through end local date
+    const startParts = getZonedDateParts(fromDate, mentorTimezone);
+    const endParts = getZonedDateParts(toDate, mentorTimezone);
+    const cursor = new Date(
+      Date.UTC(startParts.year, startParts.month - 1, startParts.day),
+    );
+    const endCursor = new Date(
+      Date.UTC(endParts.year, endParts.month - 1, endParts.day),
+    );
+
+    while (cursor <= endCursor) {
+      const year = cursor.getUTCFullYear();
+      const month = cursor.getUTCMonth() + 1;
+      const day = cursor.getUTCDate();
+
+      // Use noon in mentorTimezone to determine exact weekday without midnight DST ambiguity
+      const noonInMentorTz = zonedDateTimeToUtc(
+        year,
+        month,
+        day,
+        12,
+        0,
+        mentorTimezone,
+      );
+      const dayName = getZonedDateParts(noonInMentorTz, mentorTimezone).weekday;
       const normalizedDay = DAY_ALIASES[dayName] ?? dayName;
       const matchingDaySlots = normalized.filter(
         (s) => s.day === normalizedDay,
       );
 
-      for (const daySlots of matchingDaySlots) {
-        const [startHour, startMinute] = daySlots.startTime
+      for (const daySlot of matchingDaySlots) {
+        const [startHour, startMinute] = daySlot.startTime
           .split(':')
           .map(Number);
-        const [endHour, endMinute] = daySlots.endTime.split(':').map(Number);
+        const [endHour, endMinute] = daySlot.endTime.split(':').map(Number);
+        if (
+          Number.isNaN(startHour) ||
+          Number.isNaN(startMinute) ||
+          Number.isNaN(endHour) ||
+          Number.isNaN(endMinute)
+        ) {
+          continue;
+        }
 
-        const dayStart = new Date(current);
-        dayStart.setUTCHours(0, 0, 0, 0);
-
-        const offsetMinutes = getTimezoneOffsetMinutes(
-          mentorTimezone,
-          dayStart,
-        );
-        const slotStartMinutes = toUtcMinutes(
+        const slotStart = zonedDateTimeToUtc(
+          year,
+          month,
+          day,
           startHour,
           startMinute,
-          offsetMinutes,
+          mentorTimezone,
         );
-        const slotEndMinutes = toUtcMinutes(endHour, endMinute, offsetMinutes);
-
-        const slotStart = new Date(dayStart);
-        slotStart.setUTCMinutes(slotStartMinutes);
-
-        const slotEnd = new Date(dayStart);
-        slotEnd.setUTCMinutes(slotEndMinutes);
+        const slotEnd = zonedDateTimeToUtc(
+          year,
+          month,
+          day,
+          endHour,
+          endMinute,
+          mentorTimezone,
+        );
 
         if (slotStart < slotEnd) {
-          if (slotStart < fromDate) {
-            const diff = fromDate.getTime() - slotStart.getTime();
+          let currentSlotMs = slotStart.getTime();
+          if (currentSlotMs < fromDate.getTime()) {
+            const diff = fromDate.getTime() - currentSlotMs;
             const remainder = diff % durationMs;
-            slotStart.setTime(
-              slotStart.getTime() +
-                diff +
-                (remainder === 0 ? 0 : durationMs - remainder),
-            );
+            currentSlotMs +=
+              diff + (remainder === 0 ? 0 : durationMs - remainder);
           }
 
           while (
-            slotStart.getTime() + durationMs <= slotEnd.getTime() &&
-            slotStart <= toDate
+            currentSlotMs + durationMs <= slotEnd.getTime() &&
+            currentSlotMs <= toDate.getTime()
           ) {
-            // Must satisfy advance notice cutoff
-            if (slotStart.getTime() >= earliestBookable.getTime()) {
-              const displayTime = slotStart.toLocaleString('en-US', {
-                timeZone: timezone,
-                month: 'short',
-                day: 'numeric',
-                hour: 'numeric',
-                minute: '2-digit',
-              });
+            if (currentSlotMs >= earliestBookable.getTime()) {
+              const dt = new Date(currentSlotMs);
+              const iso = dt.toISOString();
+              if (!seenUtc.has(iso)) {
+                seenUtc.add(iso);
+                const displayTime = dt.toLocaleString('en-US', {
+                  timeZone: timezone,
+                  month: 'short',
+                  day: 'numeric',
+                  hour: 'numeric',
+                  minute: '2-digit',
+                });
 
-              slots.push({
-                slotUtc: slotStart.toISOString(),
-                displayTime,
-              });
+                slots.push({
+                  slotUtc: iso,
+                  displayTime,
+                });
+              }
             }
 
-            slotStart.setTime(slotStart.getTime() + durationMs);
+            currentSlotMs += durationMs;
           }
         }
       }
 
-      current.setUTCDate(current.getUTCDate() + 1);
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
     }
 
     if (slots.length > 0) {

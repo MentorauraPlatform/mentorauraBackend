@@ -216,6 +216,18 @@ export class MessagesService {
       );
     }
 
+    if (trimmed.length > 5000) {
+      throw new BadRequestException(
+        'Message content cannot exceed 5000 characters',
+      );
+    }
+
+    if (attachmentIds && attachmentIds.length > 10) {
+      throw new BadRequestException(
+        'Cannot attach more than 10 files to a single message',
+      );
+    }
+
     const { recipientId, recipient } = await this.validateMembership(
       userId,
       conversationId,
@@ -285,7 +297,11 @@ export class MessagesService {
         });
 
         await tx.messageAttachment.updateMany({
-          where: { id: { in: attachmentIds }, messageId: null },
+          where: {
+            id: { in: attachmentIds },
+            uploadedById: userId,
+            messageId: null,
+          },
           data: { messageId: createdMsg.id },
         });
 

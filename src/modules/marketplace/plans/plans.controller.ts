@@ -6,6 +6,8 @@ import {
   Delete,
   Body,
   Param,
+  Query,
+  ParseUUIDPipe,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -18,6 +20,8 @@ import { PlansService } from './plans.service';
 import { CreatePlanDto } from './dto/create-plan.dto';
 import { UpdatePlanDto } from './dto/update-plan.dto';
 import { JwtAuthGuard } from '../../identity/auth/guards/jwt-auth.guard';
+import { RolesGuard } from '../../../common/guards/roles.guard';
+import { Roles, Role } from '../../../common/decorators/roles.decorator';
 import { Public } from '../../../common/decorators/public.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import type { CurrentUserPayload } from '../../../common/decorators/current-user.decorator';
@@ -29,14 +33,18 @@ export class PlansController {
 
   @Get('plans')
   @Public()
-  @ApiOperation({ summary: 'List all active mentorship plans' })
+  @ApiOperation({ summary: 'List all active mentorship plans (paginated)' })
   @ApiResponse({ status: 200, description: 'Plans retrieved' })
-  findAll() {
-    return this.plansService.findAll();
+  findAll(@Query('page') page?: string, @Query('limit') limit?: string) {
+    return this.plansService.findAll(
+      page ? Number(page) : 1,
+      limit ? Number(limit) : 20,
+    );
   }
 
   @Post('mentor/plans')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.MENTOR)
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: 'Create a mentorship plan (Mentor only)' })
   @ApiResponse({ status: 201, description: 'Plan created successfully' })
@@ -49,7 +57,8 @@ export class PlansController {
   }
 
   @Get('mentor/plans')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.MENTOR)
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: 'List current mentor own plans' })
   @ApiResponse({ status: 200, description: 'Plans retrieved' })
@@ -59,13 +68,14 @@ export class PlansController {
   }
 
   @Patch('mentor/plans/:id')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.MENTOR)
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: 'Update a mentorship plan' })
   @ApiResponse({ status: 200, description: 'Plan updated' })
   async updatePlan(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdatePlanDto,
   ) {
     const data = await this.plansService.updatePlan(user.userId, id, dto);
@@ -73,13 +83,14 @@ export class PlansController {
   }
 
   @Delete('mentor/plans/:id')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.MENTOR)
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: 'Deactivate / soft-delete a mentorship plan' })
   @ApiResponse({ status: 200, description: 'Plan deactivated' })
   async deletePlan(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     const data = await this.plansService.deletePlan(user.userId, id);
     return { data };

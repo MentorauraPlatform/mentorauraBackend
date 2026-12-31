@@ -3,8 +3,10 @@ import {
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
+import { IsString, MaxLength, MinLength } from 'class-validator';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { invalidateAuthUserCache } from '../../identity/auth/strategies/jwt.strategy';
 
 export interface QueryMentorApplicationsDto {
   status?: string;
@@ -13,8 +15,15 @@ export interface QueryMentorApplicationsDto {
   limit?: number;
 }
 
-export interface RejectMentorDto {
-  rejectionReason: string;
+export class RejectMentorDto {
+  @IsString()
+  @MinLength(5, {
+    message: 'Rejection reason must be at least 5 characters long',
+  })
+  @MaxLength(1000, {
+    message: 'Rejection reason cannot exceed 1000 characters',
+  })
+  rejectionReason!: string;
 }
 
 @Injectable()
@@ -26,7 +35,7 @@ export class AdminMentorsService {
 
   async getMentorApplications(query: QueryMentorApplicationsDto) {
     const page = Math.max(Number(query.page) || 1, 1);
-    const limit = Math.max(Number(query.limit) || 10, 1);
+    const limit = Math.min(100, Math.max(Number(query.limit) || 10, 1));
     const skip = (page - 1) * limit;
 
     const where: Record<string, unknown> = {};
@@ -129,10 +138,17 @@ export class AdminMentorsService {
   ) {
     const mentor = await this.prisma.mentorProfile.findUnique({
       where: { id },
+      include: { user: { select: { email: true } } },
     });
 
     if (!mentor) {
       throw new NotFoundException(`Mentor profile with ID '${id}' not found`);
+    }
+
+    if (mentor.onboardingStatus === 'INCOMPLETE') {
+      throw new BadRequestException(
+        'Cannot approve a mentor profile whose onboarding status is INCOMPLETE',
+      );
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -157,7 +173,8 @@ export class AdminMentorsService {
           details: {
             mentorId: id,
             userId: mentor.userId,
-            email: updatedProfile.fullName,
+            email: mentor.user?.email ?? null,
+            fullName: updatedProfile.fullName,
           },
           ipAddress: ipAddress || null,
         },
@@ -165,6 +182,8 @@ export class AdminMentorsService {
 
       return updatedProfile;
     });
+
+    invalidateAuthUserCache(mentor.userId);
 
     this.eventEmitter.emit('mentor.application.approved', {
       mentorProfileId: updated.id,
@@ -181,12 +200,15 @@ export class AdminMentorsService {
     dto: RejectMentorDto,
     ipAddress?: string,
   ) {
-    if (!dto.rejectionReason || dto.rejectionReason.trim().length === 0) {
-      throw new BadRequestException('Rejection reason is required');
+    if (!dto.rejectionReason || dto.rejectionReason.trim().length < 5) {
+      throw new BadRequestException(
+        'Rejection reason must be at least 5 characters long',
+      );
     }
 
     const mentor = await this.prisma.mentorProfile.findUnique({
       where: { id },
+      include: { user: { select: { email: true } } },
     });
 
     if (!mentor) {
@@ -199,7 +221,7 @@ export class AdminMentorsService {
         data: {
           isVerified: false,
           onboardingStatus: 'REJECTED',
-          rejectionReason: dto.rejectionReason,
+          rejectionReason: dto.rejectionReason.trim(),
         },
       });
 
@@ -211,7 +233,9 @@ export class AdminMentorsService {
           details: {
             mentorId: id,
             userId: mentor.userId,
-            reason: dto.rejectionReason,
+            email: mentor.user?.email ?? null,
+            fullName: updatedProfile.fullName,
+            reason: dto.rejectionReason.trim(),
           },
           ipAddress: ipAddress || null,
         },
@@ -223,7 +247,7 @@ export class AdminMentorsService {
     this.eventEmitter.emit('mentor.application.rejected', {
       mentorProfileId: updated.id,
       userId: updated.userId,
-      reason: dto.rejectionReason,
+      reason: dto.rejectionReason.trim(),
       adminId,
     });
 

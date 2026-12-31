@@ -2,11 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { AdminUsersService } from './users.service';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { MailService } from '../../../common/services/mail.service';
-import {
-  ConflictException,
-  ForbiddenException,
-  NotFoundException,
-} from '@nestjs/common';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 
 describe('AdminUsersService', () => {
@@ -25,6 +21,7 @@ describe('AdminUsersService', () => {
             id: 'new-admin-id',
             email: data.email,
             role: data.role,
+            isActive: data.isActive,
             createdAt: new Date(),
           }),
         ),
@@ -32,7 +29,7 @@ describe('AdminUsersService', () => {
           Promise.resolve({
             id: where.id,
             email: 'target@example.com',
-            role: 'ADMIN',
+            role: UserRole.MENTEE,
             ...data,
           }),
         ),
@@ -40,6 +37,7 @@ describe('AdminUsersService', () => {
       adminAuditLog: {
         create: jest.fn().mockResolvedValue({ id: 'audit-log-1' }),
       },
+      $transaction: jest.fn().mockImplementation((cb) => cb(prisma)),
     };
 
     mailService = {
@@ -62,27 +60,33 @@ describe('AdminUsersService', () => {
   });
 
   describe('inviteAdmin', () => {
-    it('should create new admin user and send invitation email', async () => {
+    it('should create inactive pending admin user, send invite email, and NOT expose raw token in response', async () => {
       prisma.user.findUnique.mockResolvedValueOnce(null);
 
-      const result = await service.inviteAdmin('super-admin-id', {
-        email: 'officer@mentoraura.com',
-        role: 'ADMIN',
-      });
+      const result = await service.inviteAdmin(
+        'super-admin-id',
+        {
+          email: 'officer@mentoraura.com',
+          role: 'ADMIN',
+        },
+        '127.0.0.1',
+      );
 
       expect(result.data.email).toBe('officer@mentoraura.com');
       expect(result.data.role).toBe(UserRole.ADMIN);
-      expect(result.inviteToken).toBeDefined();
+      expect(result.data.isActive).toBe(false);
+      expect((result as any).inviteToken).toBeUndefined();
       expect(mailService.sendAdminInvitationEmail).toHaveBeenCalledWith(
         'officer@mentoraura.com',
         UserRole.ADMIN,
-        result.inviteToken,
+        expect.any(String),
       );
       expect(prisma.adminAuditLog.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
             action: 'ADMIN_INVITED',
             adminId: 'super-admin-id',
+            ipAddress: '127.0.0.1',
           }),
         }),
       );
@@ -106,16 +110,32 @@ describe('AdminUsersService', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
-    it('should update user active status and write audit log', async () => {
+    it('should prevent ADMIN from suspending another ADMIN', async () => {
+      prisma.user.findUnique
+        .mockResolvedValueOnce({
+          id: 'other-admin',
+          email: 'other@example.com',
+          role: UserRole.ADMIN,
+        })
+        .mockResolvedValueOnce({ role: UserRole.ADMIN });
+
+      await expect(
+        service.toggleUserActive('admin-id', 'other-admin', false),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should update user active status and write audit log with ipAddress in transaction', async () => {
       prisma.user.findUnique.mockResolvedValueOnce({
         id: 'user-2',
         email: 'user@example.com',
+        role: UserRole.MENTEE,
       });
 
       const result = await service.toggleUserActive(
         'admin-id',
         'user-2',
         false,
+        '10.0.0.1',
       );
       expect(result.data.isActive).toBe(false);
       expect(prisma.adminAuditLog.create).toHaveBeenCalledWith(
@@ -123,6 +143,7 @@ describe('AdminUsersService', () => {
           data: expect.objectContaining({
             action: 'USER_SUSPENDED',
             adminId: 'admin-id',
+            ipAddress: '10.0.0.1',
           }),
         }),
       );

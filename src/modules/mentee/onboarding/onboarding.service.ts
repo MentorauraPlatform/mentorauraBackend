@@ -4,7 +4,7 @@ import {
   ConflictException,
   BadRequestException,
 } from '@nestjs/common';
-import { SkillLevel } from '@prisma/client';
+import { Prisma, SkillLevel } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { CreateMenteeProfileDto } from './dto/create-mentee-profile.dto';
 import { UpdateMenteeProfileDto } from './dto/update-mentee-profile.dto';
@@ -113,6 +113,13 @@ export class OnboardingService {
       throw new BadRequestException('Goal is required');
     }
 
+    const existingGoals = profile.goals || [];
+    if (!existingGoals.includes(trimmedGoal)) {
+      throw new BadRequestException(
+        'Goal does not exist in your profile learning goals',
+      );
+    }
+
     const currentCompleted = profile.completedGoals || [];
     const isCompleted = currentCompleted.includes(trimmedGoal);
     const nextCompleted = isCompleted
@@ -170,14 +177,36 @@ export class OnboardingService {
   async addSkill(userId: string, dto: AddSkillDto) {
     await this.getProfileOrThrow(userId);
 
-    let skill = await this.prisma.skill.findUnique({
-      where: { name: dto.name },
+    const normalizedName = (dto.name || '').trim().replace(/\s+/g, ' ');
+    if (!normalizedName) {
+      throw new BadRequestException('Skill name cannot be empty');
+    }
+
+    let skill = await this.prisma.skill.findFirst({
+      where: { name: { equals: normalizedName, mode: 'insensitive' } },
     });
 
     if (!skill) {
-      skill = await this.prisma.skill.create({
-        data: { name: dto.name },
-      });
+      try {
+        skill = await this.prisma.skill.create({
+          data: { name: normalizedName },
+        });
+      } catch (err) {
+        if (
+          err instanceof Prisma.PrismaClientKnownRequestError &&
+          err.code === 'P2002'
+        ) {
+          skill = await this.prisma.skill.findFirst({
+            where: { name: { equals: normalizedName, mode: 'insensitive' } },
+          });
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (!skill) {
+      throw new NotFoundException('Unable to resolve skill');
     }
 
     const existing = await this.prisma.userSkill.findFirst({
@@ -185,15 +214,25 @@ export class OnboardingService {
     });
     if (existing) throw new ConflictException('Skill already added');
 
-    const userSkill = await this.prisma.userSkill.create({
-      data: {
-        userId,
-        skillId: skill.id,
-        level: dto.level || SkillLevel.BEGINNER,
-      },
-      include: { skill: true },
-    });
-    return { data: userSkill };
+    try {
+      const userSkill = await this.prisma.userSkill.create({
+        data: {
+          userId,
+          skillId: skill.id,
+          level: dto.level || SkillLevel.BEGINNER,
+        },
+        include: { skill: true },
+      });
+      return { data: userSkill };
+    } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002'
+      ) {
+        throw new ConflictException('Skill already added');
+      }
+      throw err;
+    }
   }
 
   async updateSkill(userId: string, skillId: string, dto: UpdateSkillDto) {
@@ -229,6 +268,21 @@ export class OnboardingService {
 
     if (!dto.confirmed) {
       throw new BadRequestException('You must confirm before submitting');
+    }
+
+    if (!profile.fullName || !profile.fullName.trim()) {
+      throw new BadRequestException(
+        'Please complete your full name before submitting onboarding',
+      );
+    }
+
+    if (
+      (!profile.goals || profile.goals.length === 0) &&
+      (!profile.interests || profile.interests.length === 0)
+    ) {
+      throw new BadRequestException(
+        'Please add at least one learning goal or interest before completing onboarding',
+      );
     }
 
     if (profile.onboardingCompleted) {

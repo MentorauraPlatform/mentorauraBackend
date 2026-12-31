@@ -85,6 +85,9 @@ export class MessagesController {
       this.messagingGateway.broadcastMessagesRead(id, user.userId);
     }
 
-    return { data: { count } };
+    const unreadCount = await this.messagesService.getUnreadCount(user.userId);
+    this.messagingGateway.emitUnreadCountUpdated(user.userId, unreadCount);
+
+    return { data: { count, unreadCount } };
   }
 }

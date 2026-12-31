@@ -19,10 +19,11 @@ import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import type { CurrentUserPayload } from '../../../common/decorators/current-user.decorator';
 import {
   IsEnum,
-  IsNumber,
+  IsInt,
   IsOptional,
   IsString,
   IsUUID,
+  Min,
 } from 'class-validator';
 import {
   DisputesService,
@@ -61,7 +62,8 @@ class ResolveDisputeBodyDto implements ResolveDisputeDto {
   resolutionNotes!: string;
 
   @IsOptional()
-  @IsNumber()
+  @IsInt({ message: 'Refund amount must be a whole integer' })
+  @Min(0, { message: 'Refund amount cannot be negative' })
   refundAmount?: number;
 }
 

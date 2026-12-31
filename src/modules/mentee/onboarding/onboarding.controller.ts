@@ -6,6 +6,7 @@
   Delete,
   Body,
   Param,
+  ParseUUIDPipe,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -18,6 +19,8 @@ import { OnboardingService } from './onboarding.service';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import type { CurrentUserPayload } from '../../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../identity/auth/guards/jwt-auth.guard';
+import { RolesGuard } from '../../../common/guards/roles.guard';
+import { Roles, Role } from '../../../common/decorators/roles.decorator';
 import { CreateMenteeProfileDto } from './dto/create-mentee-profile.dto';
 import { UpdateMenteeProfileDto } from './dto/update-mentee-profile.dto';
 import { UpdateInterestsDto } from './dto/update-interests.dto';
@@ -33,7 +36,8 @@ import { SubmitOnboardingDto } from './dto/submit-onboarding.dto';
 @ApiTags('Mentee Onboarding')
 @ApiBearerAuth('access-token')
 @Controller({ path: 'mentee/onboarding', version: '1' })
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.MENTEE, Role.MENTOR)
 export class OnboardingController {
   constructor(private readonly onboardingService: OnboardingService) {}
 
@@ -139,7 +143,7 @@ export class OnboardingController {
   @ApiOperation({ summary: 'Update skill level' })
   updateSkill(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('skillId') skillId: string,
+    @Param('skillId', ParseUUIDPipe) skillId: string,
     @Body() dto: UpdateSkillDto,
   ) {
     return this.onboardingService.updateSkill(user.userId, skillId, dto);
@@ -149,7 +153,7 @@ export class OnboardingController {
   @ApiOperation({ summary: 'Remove skill' })
   removeSkill(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('skillId') skillId: string,
+    @Param('skillId', ParseUUIDPipe) skillId: string,
   ) {
     return this.onboardingService.removeSkill(user.userId, skillId);
   }

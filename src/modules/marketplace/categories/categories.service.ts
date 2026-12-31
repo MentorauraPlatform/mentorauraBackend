@@ -61,13 +61,23 @@ export class CategoriesService implements OnModuleInit {
   }
 
   async findAll() {
+    const countFilter = {
+      mentorCategories: {
+        where: {
+          mentorProfile: {
+            isVerified: true,
+            onboardingStatus: 'COMPLETE',
+            user: { isActive: true },
+          },
+        },
+      },
+    };
+
     const categories = await this.prisma.category.findMany({
       orderBy: { name: 'asc' },
       include: {
         _count: {
-          select: {
-            mentorCategories: true,
-          },
+          select: countFilter,
         },
       },
     });
@@ -78,9 +88,7 @@ export class CategoriesService implements OnModuleInit {
         orderBy: { name: 'asc' },
         include: {
           _count: {
-            select: {
-              mentorCategories: true,
-            },
+            select: countFilter,
           },
         },
       });

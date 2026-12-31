@@ -7,37 +7,24 @@ type MentorshipRole = 'mentee' | 'mentor';
 export class SessionsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  private async getMentorProfileId(userId: string): Promise<string> {
-    const profile = await this.prisma.mentorProfile.findUnique({
-      where: { userId },
-      select: { id: true },
-    });
-    if (!profile) {
-      throw new NotFoundException('Mentor profile not found');
-    }
-    return profile.id;
-  }
-
   async findForMentorship(
     mentorshipId: string,
     userId: string,
-    role: MentorshipRole,
+    _role?: MentorshipRole,
   ) {
-    let where: { id: string; menteeId?: string; mentorId?: string };
-
-    if (role === 'mentee') {
-      where = { id: mentorshipId, menteeId: userId };
-    } else {
-      const mentorProfileId = await this.getMentorProfileId(userId);
-      where = { id: mentorshipId, mentorId: mentorProfileId };
-    }
-
-    const mentorship = await this.prisma.mentorship.findFirst({
-      where,
-      select: { id: true },
+    const mentorship = await this.prisma.mentorship.findUnique({
+      where: { id: mentorshipId },
+      select: {
+        id: true,
+        menteeId: true,
+        mentor: { select: { userId: true } },
+      },
     });
 
-    if (!mentorship) {
+    if (
+      !mentorship ||
+      (mentorship.menteeId !== userId && mentorship.mentor?.userId !== userId)
+    ) {
       throw new NotFoundException('Mentorship not found');
     }
 

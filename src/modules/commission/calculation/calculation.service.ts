@@ -14,7 +14,7 @@ export class CalculationService {
   constructor(private readonly rulesService: RulesService) {}
 
   /**
-   * Calculate commission split for a transaction
+   * Calculate commission split for a transaction using round-half-up integer math
    */
   async calculateSplit(
     grossAmount: bigint | number,
@@ -27,10 +27,10 @@ export class CalculationService {
         : grossAmount;
     const rule = await this.rulesService.getEffectiveRate(mentorProfileId);
 
-    // Calculate platform fee using integer math for financial accuracy
-    // platformFee = Math.round((gross * rate) / 100)
+    // Round-half-up BigInt calculation in basis points (1% = 100 bps, 100% = 10000 bps)
     const rateBasisPoints = BigInt(Math.round(rule.rate * 100));
-    const platformFee = (gross * rateBasisPoints) / BigInt(10000);
+    const platformFee =
+      (gross * rateBasisPoints + BigInt(5000)) / BigInt(10000);
     const netMentorAmount =
       gross > platformFee ? gross - platformFee : BigInt(0);
 

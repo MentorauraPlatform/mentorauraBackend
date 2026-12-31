@@ -47,6 +47,7 @@ export class ConversationsController {
     const data = await this.conversationsService.getOrCreateDirect(
       user.userId,
       targetUserId,
+      user.role,
     );
     return { data };
   }

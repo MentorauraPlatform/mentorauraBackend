@@ -2,8 +2,9 @@ import {
   Injectable,
   NotFoundException,
   ForbiddenException,
+  BadRequestException,
 } from '@nestjs/common';
-import { Plan } from '@prisma/client';
+import { Plan, MentorshipApplicationStatus } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { CreatePlanDto } from './dto/create-plan.dto';
 import { UpdatePlanDto } from './dto/update-plan.dto';
@@ -19,27 +20,51 @@ export class PlansService {
     };
   }
 
-  async findAll() {
-    const plans = await this.prisma.plan.findMany({
-      where: { isActive: true },
-      orderBy: { createdAt: 'desc' },
-      include: {
-        mentor: {
-          select: {
-            id: true,
-            fullName: true,
-            title: true,
-            company: true,
+  async findAll(page = 1, limit = 20) {
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeLimit = Math.min(50, Math.max(1, Number(limit) || 20));
+    const skip = (safePage - 1) * safeLimit;
+
+    const where = {
+      isActive: true,
+      mentor: {
+        isVerified: true,
+        onboardingStatus: 'COMPLETE',
+        user: { isActive: true },
+      },
+    };
+
+    const [total, plans] = await Promise.all([
+      this.prisma.plan.count({ where }),
+      this.prisma.plan.findMany({
+        where,
+        skip,
+        take: safeLimit,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          mentor: {
+            select: {
+              id: true,
+              fullName: true,
+              title: true,
+              company: true,
+            },
           },
         },
-      },
-    });
+      }),
+    ]);
 
     return {
       data: plans.map((p) => ({
         ...p,
         priceAmount: Number(p.priceAmount),
       })),
+      meta: {
+        total,
+        page: safePage,
+        limit: safeLimit,
+        totalPages: Math.ceil(total / safeLimit),
+      },
     };
   }
 
@@ -50,6 +75,15 @@ export class PlansService {
 
     if (!mentorProfile) {
       throw new NotFoundException('Mentor profile not found');
+    }
+
+    if (
+      !mentorProfile.isVerified ||
+      mentorProfile.onboardingStatus !== 'COMPLETE'
+    ) {
+      throw new ForbiddenException(
+        'Only verified mentors who have completed onboarding can create mentorship plans',
+      );
     }
 
     const plan = await this.prisma.plan.create({
@@ -103,6 +137,36 @@ export class PlansService {
 
     if (plan.mentorId !== mentorProfile.id) {
       throw new ForbiddenException('You can only update your own plans');
+    }
+
+    const mutatingCommercialTerms =
+      (dto.priceAmount !== undefined &&
+        BigInt(dto.priceAmount) !== plan.priceAmount) ||
+      (dto.currency !== undefined && String(dto.currency) !== plan.currency) ||
+      (dto.sessionsPerMonth !== undefined &&
+        dto.sessionsPerMonth !== plan.sessionsPerMonth);
+
+    if (mutatingCommercialTerms) {
+      const [activeMentorships, pendingApplications] = await Promise.all([
+        this.prisma.mentorship.count({
+          where: {
+            planId,
+            status: { in: ['INTRO', 'ACTIVE', 'PAUSED'] },
+          },
+        }),
+        this.prisma.mentorshipApplication.count({
+          where: {
+            planId,
+            status: MentorshipApplicationStatus.PENDING,
+          },
+        }),
+      ]);
+
+      if (activeMentorships > 0 || pendingApplications > 0) {
+        throw new BadRequestException(
+          'Cannot modify price, currency, or sessionsPerMonth on a plan with active mentorships or pending applications. Create a new plan instead.',
+        );
+      }
     }
 
     const updated = await this.prisma.plan.update({
@@ -163,6 +227,9 @@ export class PlansService {
         OR: isUuid
           ? [{ id: slugOrId }, { slug: slugOrId }]
           : [{ slug: slugOrId }],
+        isVerified: true,
+        onboardingStatus: 'COMPLETE',
+        user: { isActive: true },
       },
     });
 

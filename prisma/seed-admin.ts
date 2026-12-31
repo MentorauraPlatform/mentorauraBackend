@@ -4,8 +4,14 @@ import * as bcrypt from 'bcryptjs';
 const prisma = new PrismaClient();
 
 async function main() {
-  const email = process.env.INITIAL_ADMIN_EMAIL || 'admins@mentoraura.com';
-  const rawPassword = process.env.INITIAL_ADMIN_PASSWORD || 'Admin123!';
+  const isProd = process.env.NODE_ENV === 'production';
+  const email = process.env.INITIAL_ADMIN_EMAIL || (isProd ? '' : 'admins@mentoraura.com');
+  const rawPassword = process.env.INITIAL_ADMIN_PASSWORD || (isProd ? '' : 'Admin123!');
+  if (!email || !rawPassword || (isProd && rawPassword.length < 12)) {
+    throw new Error(
+      'INITIAL_ADMIN_EMAIL and a strong INITIAL_ADMIN_PASSWORD (>=12 chars) are required in production.',
+    );
+  }
   const fullName = process.env.INITIAL_ADMIN_NAME || 'Super Administrator';
   const passwordHash = await bcrypt.hash(rawPassword, 12);
 

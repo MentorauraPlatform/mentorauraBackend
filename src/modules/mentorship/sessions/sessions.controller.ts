@@ -1,4 +1,10 @@
-import { Controller, Get, Param, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  UseGuards,
+} from '@nestjs/common';
 import {
   ApiTags,
   ApiOperation,
@@ -24,9 +30,8 @@ export class SessionsController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   findSessions(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
-    const role = user.role?.toLowerCase() === 'mentor' ? 'mentor' : 'mentee';
-    return this.sessionsService.findForMentorship(id, user.userId, role);
+    return this.sessionsService.findForMentorship(id, user.userId);
   }
 }

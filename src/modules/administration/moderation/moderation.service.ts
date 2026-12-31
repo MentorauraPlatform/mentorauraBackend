@@ -2,9 +2,17 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { PrismaService } from '../../../common/prisma/prisma.service';
-import { ModerationStatus, ModerationTargetType, Prisma } from '@prisma/client';
+import {
+  ModerationStatus,
+  ModerationTargetType,
+  Prisma,
+  UserRole,
+} from '@prisma/client';
+import { invalidateAuthUserCache } from '../../identity/auth/strategies/jwt.strategy';
 
 export interface GetReportsFilter {
   page?: number;
@@ -65,149 +73,165 @@ export class ModerationService {
       this.prisma.moderationReport.count({ where }),
     ]);
 
-    // Hydrate preview content for each report
-    const hydrated = await Promise.all(
-      reports.map(async (report) => {
-        let targetPreview: any = null;
+    // Batch-fetch targets by type (eliminates N+1 queries)
+    const messageIds = reports
+      .filter((r) => r.targetType === ModerationTargetType.MESSAGE)
+      .map((r) => r.targetId);
+    const userIds = reports
+      .filter((r) => r.targetType === ModerationTargetType.USER_PROFILE)
+      .map((r) => r.targetId);
+    const reviewIds = reports
+      .filter((r) => r.targetType === ModerationTargetType.REVIEW)
+      .map((r) => r.targetId);
 
-        try {
-          if (report.targetType === ModerationTargetType.MESSAGE) {
-            const msg = await this.prisma.message.findUnique({
-              where: { id: report.targetId },
-              include: {
-                sender: {
-                  select: {
-                    id: true,
-                    email: true,
-                    role: true,
-                    menteeProfile: {
-                      select: { fullName: true, avatarUrl: true },
-                    },
-                    mentorProfile: { select: { fullName: true } },
+    const [messages, users, reviews] = await Promise.all([
+      messageIds.length > 0
+        ? this.prisma.message.findMany({
+            where: { id: { in: messageIds } },
+            include: {
+              sender: {
+                select: {
+                  id: true,
+                  email: true,
+                  role: true,
+                  menteeProfile: {
+                    select: { fullName: true, avatarUrl: true },
+                  },
+                  mentorProfile: { select: { fullName: true } },
+                },
+              },
+            },
+          })
+        : Promise.resolve([]),
+      userIds.length > 0
+        ? this.prisma.user.findMany({
+            where: { id: { in: userIds } },
+            select: {
+              id: true,
+              email: true,
+              role: true,
+              isActive: true,
+              mentorProfile: {
+                select: {
+                  id: true,
+                  fullName: true,
+                  headline: true,
+                  bio: true,
+                  isVerified: true,
+                },
+              },
+              menteeProfile: {
+                select: {
+                  id: true,
+                  fullName: true,
+                  avatarUrl: true,
+                  headline: true,
+                },
+              },
+            },
+          })
+        : Promise.resolve([]),
+      reviewIds.length > 0
+        ? this.prisma.review.findMany({
+            where: { id: { in: reviewIds } },
+            include: {
+              reviewer: {
+                select: {
+                  id: true,
+                  email: true,
+                  menteeProfile: {
+                    select: { fullName: true, avatarUrl: true },
                   },
                 },
               },
-            });
-            if (msg) {
-              const senderName =
-                msg.sender.mentorProfile?.fullName ||
-                msg.sender.menteeProfile?.fullName ||
-                msg.sender.email;
-              const senderAvatar = msg.sender.menteeProfile?.avatarUrl || null;
-              targetPreview = {
-                type: 'MESSAGE',
-                id: msg.id,
-                content: msg.content,
-                createdAt: msg.createdAt,
-                sender: {
-                  id: msg.sender.id,
-                  name: senderName,
-                  email: msg.sender.email,
-                  avatarUrl: senderAvatar,
-                },
-              };
-            }
-          } else if (report.targetType === ModerationTargetType.USER_PROFILE) {
-            const user = await this.prisma.user.findUnique({
-              where: { id: report.targetId },
-              select: {
-                id: true,
-                email: true,
-                role: true,
-                isActive: true,
-                mentorProfile: {
-                  select: {
-                    id: true,
-                    fullName: true,
-                    headline: true,
-                    bio: true,
-                    isVerified: true,
-                  },
-                },
-                menteeProfile: {
-                  select: {
-                    id: true,
-                    fullName: true,
-                    avatarUrl: true,
-                    headline: true,
-                  },
-                },
-              },
-            });
-            if (user) {
-              const name =
-                user.mentorProfile?.fullName ||
-                user.menteeProfile?.fullName ||
-                user.email;
-              const avatar = user.menteeProfile?.avatarUrl || null;
-              targetPreview = {
-                type: 'USER_PROFILE',
-                id: user.id,
-                name,
-                email: user.email,
-                avatarUrl: avatar,
-                role: user.role,
-                isActive: user.isActive,
-                headline:
-                  user.mentorProfile?.headline || user.menteeProfile?.headline,
-                bio: user.mentorProfile?.bio,
-              };
-            }
-          } else if (report.targetType === ModerationTargetType.REVIEW) {
-            const review = await this.prisma.review.findUnique({
-              where: { id: report.targetId },
-              include: {
-                reviewer: {
-                  select: {
-                    id: true,
-                    email: true,
-                    menteeProfile: {
-                      select: { fullName: true, avatarUrl: true },
-                    },
-                  },
-                },
-              },
-            });
-            if (review) {
-              targetPreview = {
-                type: 'REVIEW',
-                id: review.id,
-                rating: review.rating,
-                comment: review.comment,
-                author: {
-                  id: review.reviewer.id,
-                  name:
-                    review.reviewer.menteeProfile?.fullName ||
-                    review.reviewer.email,
-                  avatarUrl: review.reviewer.menteeProfile?.avatarUrl || null,
-                },
-              };
-            }
-          }
-        } catch {
-          // If deleted or lookup fails, targetPreview stays null
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const messageMap = new Map(messages.map((m) => [m.id, m] as const));
+    const userMap = new Map(users.map((u) => [u.id, u] as const));
+    const reviewMap = new Map(reviews.map((r) => [r.id, r] as const));
+
+    const hydrated = reports.map((report) => {
+      let targetPreview: any = null;
+
+      if (report.targetType === ModerationTargetType.MESSAGE) {
+        const msg = messageMap.get(report.targetId);
+        if (msg) {
+          const senderName =
+            msg.sender.mentorProfile?.fullName ||
+            msg.sender.menteeProfile?.fullName ||
+            msg.sender.email;
+          targetPreview = {
+            type: 'MESSAGE',
+            id: msg.id,
+            content: msg.content,
+            createdAt: msg.createdAt,
+            sender: {
+              id: msg.sender.id,
+              name: senderName,
+              email: msg.sender.email,
+              avatarUrl: msg.sender.menteeProfile?.avatarUrl || null,
+            },
+          };
         }
+      } else if (report.targetType === ModerationTargetType.USER_PROFILE) {
+        const user = userMap.get(report.targetId);
+        if (user) {
+          const name =
+            user.mentorProfile?.fullName ||
+            user.menteeProfile?.fullName ||
+            user.email;
+          targetPreview = {
+            type: 'USER_PROFILE',
+            id: user.id,
+            name,
+            email: user.email,
+            avatarUrl: user.menteeProfile?.avatarUrl || null,
+            role: user.role,
+            isActive: user.isActive,
+            headline:
+              user.mentorProfile?.headline || user.menteeProfile?.headline,
+            bio: user.mentorProfile?.bio,
+          };
+        }
+      } else if (report.targetType === ModerationTargetType.REVIEW) {
+        const review = reviewMap.get(report.targetId);
+        if (review) {
+          targetPreview = {
+            type: 'REVIEW',
+            id: review.id,
+            rating: review.rating,
+            comment: review.comment,
+            author: {
+              id: review.reviewer.id,
+              name:
+                review.reviewer.menteeProfile?.fullName ||
+                review.reviewer.email,
+              avatarUrl: review.reviewer.menteeProfile?.avatarUrl || null,
+            },
+          };
+        }
+      }
 
-        const reporterName =
-          report.reporter?.mentorProfile?.fullName ||
-          report.reporter?.menteeProfile?.fullName ||
-          report.reporter?.email ||
-          'Unknown';
-        const reporterAvatar =
-          report.reporter?.menteeProfile?.avatarUrl || null;
+      const reporterName =
+        report.reporter?.mentorProfile?.fullName ||
+        report.reporter?.menteeProfile?.fullName ||
+        report.reporter?.email ||
+        'Unknown';
 
-        return {
-          ...report,
-          reporter: {
-            id: report.reporterId,
-            name: reporterName,
-            email: report.reporter?.email,
-            avatarUrl: reporterAvatar,
-          },
-          targetPreview,
-        };
-      }),
-    );
+      return {
+        ...report,
+        reporter: {
+          id: report.reporterId,
+          name: reporterName,
+          email: report.reporter?.email,
+          avatarUrl: report.reporter?.menteeProfile?.avatarUrl || null,
+        },
+        targetPreview,
+      };
+    });
 
     return {
       data: hydrated,
@@ -265,9 +289,47 @@ export class ModerationService {
   }
 
   async createReport(reporterId: string, dto: CreateReportDto) {
-    if (!dto.targetType || !dto.targetId || !dto.reason) {
+    if (!dto.targetType || !dto.targetId || !dto.reason || !dto.reason.trim()) {
       throw new BadRequestException(
         'Target type, target ID, and reason are required',
+      );
+    }
+
+    // Verify target exists
+    if (dto.targetType === ModerationTargetType.MESSAGE) {
+      const msg = await this.prisma.message.findUnique({
+        where: { id: dto.targetId },
+        select: { id: true },
+      });
+      if (!msg) throw new NotFoundException('Reported message not found');
+    } else if (dto.targetType === ModerationTargetType.USER_PROFILE) {
+      const user = await this.prisma.user.findUnique({
+        where: { id: dto.targetId },
+        select: { id: true },
+      });
+      if (!user) throw new NotFoundException('Reported user not found');
+    } else if (dto.targetType === ModerationTargetType.REVIEW) {
+      const review = await this.prisma.review.findUnique({
+        where: { id: dto.targetId },
+        select: { id: true },
+      });
+      if (!review) throw new NotFoundException('Reported review not found');
+    }
+
+    // Prevent duplicate PENDING reports by the same reporter for the same target
+    const existingPending = await this.prisma.moderationReport.findFirst({
+      where: {
+        reporterId,
+        targetType: dto.targetType,
+        targetId: dto.targetId,
+        status: ModerationStatus.PENDING,
+      },
+      select: { id: true },
+    });
+
+    if (existingPending) {
+      throw new ConflictException(
+        'You already have a pending moderation report for this item',
       );
     }
 
@@ -276,7 +338,7 @@ export class ModerationService {
         reporterId,
         targetType: dto.targetType,
         targetId: dto.targetId,
-        reason: dto.reason,
+        reason: dto.reason.trim(),
         details: dto.details || null,
         status: ModerationStatus.PENDING,
       },
@@ -311,18 +373,44 @@ export class ModerationService {
         ? ModerationStatus.DISMISSED
         : ModerationStatus.ACTION_TAKEN;
 
+    let suspendedUserId: string | null = null;
+
     await this.prisma.$transaction(async (tx) => {
-      // Execute the physical action
       if (dto.action === 'DELETE_CONTENT') {
         if (report.targetType === ModerationTargetType.MESSAGE) {
           await tx.message.deleteMany({ where: { id: report.targetId } });
         } else if (report.targetType === ModerationTargetType.REVIEW) {
-          await tx.review.deleteMany({ where: { id: report.targetId } });
+          const review = await tx.review.findUnique({
+            where: { id: report.targetId },
+            select: { id: true, mentorId: true },
+          });
+          if (review) {
+            await tx.$queryRaw`SELECT id FROM mentor_profiles WHERE id = ${review.mentorId}::uuid FOR UPDATE`;
+            await tx.review.delete({ where: { id: review.id } });
+
+            const agg = await tx.review.aggregate({
+              where: { mentorId: review.mentorId },
+              _avg: { rating: true },
+              _count: { _all: true },
+            });
+            const newCount = agg._count._all;
+            const newAvg =
+              newCount > 0 && agg._avg.rating !== null
+                ? Number(agg._avg.rating.toFixed(1))
+                : 0.0;
+
+            await tx.mentorProfile.update({
+              where: { id: review.mentorId },
+              data: {
+                ratingAvg: newAvg,
+                reviewCount: newCount,
+              },
+            });
+          }
         }
       } else if (dto.action === 'SUSPEND_USER') {
         let userIdToSuspend = report.targetId;
 
-        // If target was a message or review, find the author
         if (report.targetType === ModerationTargetType.MESSAGE) {
           const msg = await tx.message.findUnique({
             where: { id: report.targetId },
@@ -347,17 +435,28 @@ export class ModerationService {
           where: { id: userIdToSuspend },
           select: { role: true },
         });
-        if (targetUser?.role === 'SUPER_ADMIN') {
-          throw new BadRequestException('Cannot suspend a SUPER_ADMIN account');
+        if (targetUser?.role === UserRole.SUPER_ADMIN) {
+          throw new ForbiddenException('Cannot suspend a SUPER_ADMIN account');
+        }
+        if (targetUser?.role === UserRole.ADMIN) {
+          const caller = await tx.user.findUnique({
+            where: { id: adminId },
+            select: { role: true },
+          });
+          if (caller?.role !== UserRole.SUPER_ADMIN) {
+            throw new ForbiddenException(
+              'Only a SUPER_ADMIN can suspend an ADMIN account',
+            );
+          }
         }
 
         await tx.user.updateMany({
           where: { id: userIdToSuspend },
           data: { isActive: false },
         });
+        suspendedUserId = userIdToSuspend;
       }
 
-      // Update report status
       await tx.moderationReport.update({
         where: { id: reportId },
         data: {
@@ -368,7 +467,6 @@ export class ModerationService {
         },
       });
 
-      // Audit log
       await tx.adminAuditLog.create({
         data: {
           adminId,
@@ -380,10 +478,14 @@ export class ModerationService {
             action: dto.action,
             notes: dto.notes,
           },
-          ipAddress: ipAddress || '127.0.0.1',
+          ipAddress: ipAddress || null,
         },
       });
     });
+
+    if (suspendedUserId) {
+      invalidateAuthUserCache(suspendedUserId);
+    }
 
     return {
       message: `Moderation action ${dto.action} successfully applied`,

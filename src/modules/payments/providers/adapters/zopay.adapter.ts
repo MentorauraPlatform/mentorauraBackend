@@ -91,54 +91,82 @@ export class ZopayAdapter implements IPaymentProvider {
   readonly name = 'zopay';
   private readonly logger = new Logger(ZopayAdapter.name);
 
+  private readonly isProd: boolean;
   private readonly baseUrl: string;
   private readonly merchantId: string;
   private readonly apiKey: string;
   private readonly secretKey: string;
   private readonly webhookSecret: string;
   private readonly origin: string;
+  private readonly isSimulationMode: boolean;
   private readonly isConfigured: boolean;
 
   constructor(private readonly configService: ConfigService) {
+    this.isProd =
+      (this.configService.get<string>('NODE_ENV') || process.env.NODE_ENV) ===
+      'production';
+
     this.baseUrl = (
       this.configService.get<string>('ZOPAY_BASE_URL') ||
       'https://sandbox.zopay.co'
     ).replace(/\/$/, '');
 
-    this.merchantId =
-      this.configService.get<string>('ZOPAY_MERCHANT_ID') ||
-      '5d7470c6-ed1e-49b1-a3a0-89230d5deca0';
-    this.apiKey = this.configService.get<string>('ZOPAY_API_KEY') || '';
-    this.secretKey = this.configService.get<string>('ZOPAY_SECRET_KEY') || '';
-    this.webhookSecret =
+    this.merchantId = (
+      this.configService.get<string>('ZOPAY_MERCHANT_ID') || ''
+    ).trim();
+    this.apiKey = (
+      this.configService.get<string>('ZOPAY_API_KEY') || ''
+    ).trim();
+    this.secretKey = (
+      this.configService.get<string>('ZOPAY_SECRET_KEY') || ''
+    ).trim();
+    this.webhookSecret = (
       this.configService.get<string>('ZOPAY_WEBHOOK_SECRET') ||
       this.configService.get<string>('PAYMENT_WEBHOOK_SECRET') ||
-      '';
-    this.origin =
+      ''
+    ).trim();
+
+    const rawOrigin =
       this.configService.get<string>('ZOPAY_ORIGIN') ||
       this.configService.get<string>('FRONTEND_URL') ||
       'http://localhost:3000';
+    this.origin = rawOrigin.split(',')[0].trim().replace(/\/$/, '');
 
-    const simulationMode = this.configService.get<string>(
+    const simulationFlag = this.configService.get<string>(
       'ZOPAY_SIMULATION_MODE',
     );
-    const isMock = simulationMode === 'true' || simulationMode === '1';
+    const wantsSimulation = simulationFlag === 'true' || simulationFlag === '1';
 
-    this.isConfigured = Boolean(this.apiKey) && !isMock;
+    if (this.isProd && (!this.apiKey || !this.merchantId)) {
+      throw new Error(
+        'CRITICAL CONFIGURATION ERROR: ZOPAY_API_KEY and ZOPAY_MERCHANT_ID must be configured in production.',
+      );
+    }
 
-    if (!this.isConfigured) {
-      if (isMock) {
-        this.logger.warn(
-          '⚠️ ZoPay running in mock simulation mode (ZOPAY_SIMULATION_MODE=true). Live API calls disabled.',
-        );
-      } else {
-        this.logger.warn(
-          '⚠️ ZoPay API key is not configured (ZOPAY_API_KEY). Falling back to mock simulation mode for local testing.',
-        );
-      }
+    // Simulation is strictly restricted to non-production AND explicit ZOPAY_SIMULATION_MODE=true
+    this.isSimulationMode = !this.isProd && wantsSimulation;
+    this.isConfigured =
+      Boolean(this.apiKey && this.merchantId) && !this.isSimulationMode;
+
+    if (this.isSimulationMode) {
+      this.logger.warn(
+        '⚠️ ZoPay running in mock simulation mode (NODE_ENV !== production && ZOPAY_SIMULATION_MODE=true). Live API calls disabled.',
+      );
+    } else if (!this.isConfigured) {
+      this.logger.warn(
+        '⚠️ ZoPay credentials (ZOPAY_API_KEY / ZOPAY_MERCHANT_ID) are not configured. Set ZOPAY_SIMULATION_MODE=true in development to simulate payments.',
+      );
     } else {
       this.logger.log(
         `ZoPay Gateway configured with API key (${this.apiKey.slice(0, 8)}...). Live calls enabled.`,
+      );
+    }
+  }
+
+  private assertConfiguredOrSimulating(): void {
+    if (!this.isConfigured && !this.isSimulationMode) {
+      throw new Error(
+        'ZoPay payment gateway is not configured (missing ZOPAY_API_KEY or ZOPAY_MERCHANT_ID).',
       );
     }
   }
@@ -192,9 +220,10 @@ export class ZopayAdapter implements IPaymentProvider {
   async createCollectionQuote(
     params: ZoPayQuoteRequest,
   ): Promise<ZoPayQuoteResponse> {
+    this.assertConfiguredOrSimulating();
     const path = '/api/v1/wallets/quote';
 
-    if (!this.isConfigured) {
+    if (!this.isConfigured && this.isSimulationMode) {
       this.logger.log(
         `[SIMULATION] ZoPay createCollectionQuote: ${params.gateway} ${params.amount} ${params.currency} for ${params.payer.msisdn}`,
       );
@@ -242,9 +271,10 @@ export class ZopayAdapter implements IPaymentProvider {
   async executeCollection(
     params: ZoPayCollectRequest,
   ): Promise<ZoPayCollectResponse> {
+    this.assertConfiguredOrSimulating();
     const path = '/api/v1/wallets/collect';
 
-    if (!this.isConfigured) {
+    if (!this.isConfigured && this.isSimulationMode) {
       this.logger.log(
         `[SIMULATION] ZoPay executeCollection with quote ${params.quote_id} idempotencyKey ${params.idempotency_key}`,
       );
@@ -288,9 +318,10 @@ export class ZopayAdapter implements IPaymentProvider {
   async createHostedCheckoutSession(
     params: ZoPayCheckoutSessionRequest,
   ): Promise<ZoPayCheckoutSessionResponse> {
+    this.assertConfiguredOrSimulating();
     const path = '/api/v1/checkout/sessions';
 
-    if (!this.isConfigured) {
+    if (!this.isConfigured && this.isSimulationMode) {
       const mockId = `mock-session-${crypto.randomUUID()}`;
       this.logger.log(
         `[SIMULATION] ZoPay createHostedCheckoutSession: ${params.amount} ${params.currency}`,
@@ -338,9 +369,11 @@ export class ZopayAdapter implements IPaymentProvider {
   async getTransactionStatus(
     transactionId: string,
   ): Promise<ZoPayTransactionStatusResponse> {
+    this.assertConfiguredOrSimulating();
     const path = `/api/v1/wallets/transactions/${transactionId}`;
 
-    if (!this.isConfigured || transactionId.startsWith('mock-')) {
+    // NEVER simulate in production or when live gateway is configured!
+    if (!this.isProd && !this.isConfigured && this.isSimulationMode) {
       this.logger.log(
         `[SIMULATION] ZoPay getTransactionStatus for ${transactionId}`,
       );
@@ -378,12 +411,11 @@ export class ZopayAdapter implements IPaymentProvider {
   }
 
   /**
-   * Verify Webhook Signature according to ZoPay Docs:
-   * - Headers: x-zo-signature, x-zo-timestamp (in ms)
+   * Verify Webhook Signature (FAIL-CLOSED):
+   * - Requires non-empty webhookSecret (not 'change-me')
+   * - Requires valid numeric x-zo-timestamp (supports seconds or milliseconds, freshness <= 5 min)
    * - String to sign: `${timestamp}.${rawBody}`
-   * - Expected: HMAC-SHA256(WEBHOOK_SECRET, stringToSign) in hex
-   * - Timing-safe comparison
-   * - Timestamp freshness check (<= 5 minutes)
+   * - Expected: HMAC-SHA256(WEBHOOK_SECRET, stringToSign) in hex, timing-safe comparison
    */
   verifyWebhookSignature(
     rawPayload: string | Buffer,
@@ -397,36 +429,40 @@ export class ZopayAdapter implements IPaymentProvider {
 
     const secret = this.webhookSecret;
     if (!secret || secret === 'change-me') {
-      this.logger.warn(
-        'ZoPay webhook secret not configured; skipping signature verification',
+      this.logger.error(
+        'ZoPay webhook secret is not configured; rejecting webhook (fail-closed)',
       );
-      return true;
+      return false;
     }
 
-    // Check timestamp freshness if provided
-    if (timestamp) {
-      const parsedTime = parseInt(timestamp, 10);
-      if (!isNaN(parsedTime)) {
-        const now = Date.now();
-        const age = Math.abs(now - parsedTime);
-        if (age > 5 * 60 * 1000) {
-          this.logger.warn(
-            `Webhook request rejected: timestamp age ${age}ms exceeds 5 minutes`,
-          );
-          return false;
-        }
-      }
+    // Require valid numeric timestamp header
+    const trimmedTimestamp = timestamp?.trim();
+    if (!trimmedTimestamp || !/^\d+$/.test(trimmedTimestamp)) {
+      this.logger.warn(
+        'Webhook request rejected: missing or non-numeric timestamp header',
+      );
+      return false;
+    }
+
+    const parsedTime = Number(trimmedTimestamp);
+    if (!Number.isFinite(parsedTime) || Number.isNaN(parsedTime)) {
+      this.logger.warn('Webhook request rejected: invalid timestamp header');
+      return false;
+    }
+
+    const timestampMs = parsedTime < 1e12 ? parsedTime * 1000 : parsedTime;
+    const age = Math.abs(Date.now() - timestampMs);
+    if (age > 5 * 60 * 1000) {
+      this.logger.warn(
+        `Webhook request rejected: timestamp age ${age}ms exceeds 5 minutes`,
+      );
+      return false;
     }
 
     const payloadString =
       typeof rawPayload === 'string' ? rawPayload : rawPayload.toString('utf8');
 
-    // Formula per ZoPay Webhook Security docs:
-    // If timestamp is sent in header, stringToSign = `${timestamp}.${payload}`
-    // Otherwise fallback to `${payload}`
-    const stringToSign = timestamp
-      ? `${timestamp}.${payloadString}`
-      : payloadString;
+    const stringToSign = `${trimmedTimestamp}.${payloadString}`;
 
     const expectedSignature = crypto
       .createHmac('sha256', secret)
@@ -435,15 +471,20 @@ export class ZopayAdapter implements IPaymentProvider {
 
     const cleanSignature = signature.trim().replace(/^sha256=/i, '');
 
-    if (expectedSignature.length !== cleanSignature.length) {
+    if (
+      expectedSignature.length !== cleanSignature.length ||
+      !/^[0-9a-fA-F]+$/.test(cleanSignature)
+    ) {
       return false;
     }
 
     try {
-      return crypto.timingSafeEqual(
-        Buffer.from(expectedSignature, 'hex'),
-        Buffer.from(cleanSignature, 'hex'),
-      );
+      const expectedBuf = Buffer.from(expectedSignature, 'hex');
+      const providedBuf = Buffer.from(cleanSignature, 'hex');
+      if (expectedBuf.length !== providedBuf.length) {
+        return false;
+      }
+      return crypto.timingSafeEqual(expectedBuf, providedBuf);
     } catch {
       return false;
     }
@@ -482,7 +523,6 @@ export class ZopayAdapter implements IPaymentProvider {
       };
     }
 
-    // Hosted checkout session fallback
     const session = await this.createHostedCheckoutSession({
       amount: payload.amount.toString(),
       currency: payload.currency,

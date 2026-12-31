@@ -6,6 +6,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 
 export interface ParticipantSummary {
@@ -299,14 +300,32 @@ export class ConversationsService {
     });
 
     if (!conversation) {
-      conversation = await this.prisma.conversation.create({
-        data: {
-          mentorshipId,
-          participant1Id,
-          participant2Id,
-          lastMessageAt: new Date(),
-        },
-      });
+      try {
+        conversation = await this.prisma.conversation.create({
+          data: {
+            mentorshipId,
+            participant1Id,
+            participant2Id,
+            lastMessageAt: new Date(),
+          },
+        });
+      } catch (err) {
+        if (
+          err instanceof Prisma.PrismaClientKnownRequestError &&
+          err.code === 'P2002'
+        ) {
+          conversation = await this.prisma.conversation.findUniqueOrThrow({
+            where: {
+              participant1Id_participant2Id: {
+                participant1Id,
+                participant2Id,
+              },
+            },
+          });
+        } else {
+          throw err;
+        }
+      }
     } else if (!conversation.mentorshipId) {
       conversation = await this.prisma.conversation.update({
         where: { id: conversation.id },
@@ -323,6 +342,7 @@ export class ConversationsService {
   async getOrCreateDirect(
     userId: string,
     targetUserId: string,
+    callerRole?: string,
   ): Promise<ConversationSummary> {
     const { participant1Id, participant2Id } = this.canonicalizeParticipants(
       userId,
@@ -331,9 +351,68 @@ export class ConversationsService {
 
     const targetUser = await this.prisma.user.findUnique({
       where: { id: targetUserId },
+      select: {
+        id: true,
+        isActive: true,
+        mentorProfile: {
+          select: { id: true, isVerified: true, onboardingStatus: true },
+        },
+      },
     });
-    if (!targetUser) {
-      throw new NotFoundException(`User ${targetUserId} not found`);
+
+    if (!targetUser || !targetUser.isActive) {
+      throw new NotFoundException(`User ${targetUserId} not found or inactive`);
+    }
+
+    const normalizedRole = callerRole?.toLowerCase();
+    const isAdmin =
+      normalizedRole === 'admin' || normalizedRole === 'super_admin';
+    const targetIsVerifiedMentor = Boolean(
+      targetUser.mentorProfile?.isVerified &&
+      targetUser.mentorProfile?.onboardingStatus === 'COMPLETE',
+    );
+
+    if (!isAdmin && !targetIsVerifiedMentor) {
+      const [existingMentorship, existingApplication, existingConversation] =
+        await Promise.all([
+          this.prisma.mentorship.findFirst({
+            where: {
+              OR: [
+                { menteeId: userId, mentor: { userId: targetUserId } },
+                { menteeId: targetUserId, mentor: { userId } },
+              ],
+            },
+            select: { id: true },
+          }),
+          this.prisma.mentorshipApplication.findFirst({
+            where: {
+              OR: [
+                { menteeId: userId, mentor: { userId: targetUserId } },
+                { menteeId: targetUserId, mentor: { userId } },
+              ],
+            },
+            select: { id: true },
+          }),
+          this.prisma.conversation.findUnique({
+            where: {
+              participant1Id_participant2Id: {
+                participant1Id,
+                participant2Id,
+              },
+            },
+            select: { id: true },
+          }),
+        ]);
+
+      if (
+        !existingMentorship &&
+        !existingApplication &&
+        !existingConversation
+      ) {
+        throw new ForbiddenException(
+          'You can only message verified mentors or users with whom you share a mentorship or application.',
+        );
+      }
     }
 
     let conversation = await this.prisma.conversation.findUnique({
@@ -346,13 +425,31 @@ export class ConversationsService {
     });
 
     if (!conversation) {
-      conversation = await this.prisma.conversation.create({
-        data: {
-          participant1Id,
-          participant2Id,
-          lastMessageAt: new Date(),
-        },
-      });
+      try {
+        conversation = await this.prisma.conversation.create({
+          data: {
+            participant1Id,
+            participant2Id,
+            lastMessageAt: new Date(),
+          },
+        });
+      } catch (err) {
+        if (
+          err instanceof Prisma.PrismaClientKnownRequestError &&
+          err.code === 'P2002'
+        ) {
+          conversation = await this.prisma.conversation.findUniqueOrThrow({
+            where: {
+              participant1Id_participant2Id: {
+                participant1Id,
+                participant2Id,
+              },
+            },
+          });
+        } else {
+          throw err;
+        }
+      }
     }
 
     return this.getConversationById(userId, conversation.id);

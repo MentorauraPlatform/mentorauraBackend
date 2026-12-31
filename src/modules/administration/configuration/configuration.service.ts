@@ -77,6 +77,62 @@ export class ConfigurationService {
     return map;
   }
 
+  private validateSettingValue(key: string, value: string): void {
+    const numVal = Number(value);
+
+    switch (key) {
+      case 'global_commission_rate':
+      case 'platform_commission_percent':
+        if (!Number.isFinite(numVal) || numVal < 0 || numVal > 50) {
+          throw new BadRequestException(
+            `${key} must be a number between 0 and 50`,
+          );
+        }
+        break;
+      case 'auto_cancel_hours':
+        if (!Number.isFinite(numVal) || numVal < 1 || numVal > 168) {
+          throw new BadRequestException(
+            'auto_cancel_hours must be a number between 1 and 168',
+          );
+        }
+        break;
+      case 'dispute_grace_period_days':
+        if (!Number.isFinite(numVal) || numVal < 1 || numVal > 90) {
+          throw new BadRequestException(
+            'dispute_grace_period_days must be a number between 1 and 90',
+          );
+        }
+        break;
+      case 'min_payout_amount':
+        if (!Number.isFinite(numVal) || numVal < 0 || numVal > 100000000) {
+          throw new BadRequestException(
+            'min_payout_amount must be a non-negative number',
+          );
+        }
+        break;
+      case 'support_email':
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+          throw new BadRequestException(
+            'support_email must be a valid email address',
+          );
+        }
+        break;
+      case 'terms_url':
+      case 'privacy_url':
+        try {
+          const parsed = new URL(value);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new Error('Invalid protocol');
+          }
+        } catch {
+          throw new BadRequestException(`${key} must be a valid http(s) URL`);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
   async updateSettings(
     adminId: string,
     settings: Record<string, string>,
@@ -91,6 +147,11 @@ export class ConfigurationService {
     } else if (settingsToSave.platform_commission_percent !== undefined) {
       settingsToSave.global_commission_rate =
         settingsToSave.platform_commission_percent;
+    }
+
+    for (const [key, value] of Object.entries(settingsToSave)) {
+      if (value === undefined || value === null) continue;
+      this.validateSettingValue(key, String(value).trim());
     }
 
     await this.prisma.$transaction(async (tx) => {

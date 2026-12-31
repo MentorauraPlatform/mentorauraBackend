@@ -98,6 +98,19 @@ export class ApplicationsService {
       throw new NotFoundException('Mentor profile not found');
     }
 
+    if (existing.isVerified) {
+      const changingIdDoc =
+        dto.idDocumentUrl !== undefined &&
+        dto.idDocumentUrl !== existing.idDocumentUrl;
+      const changingCv =
+        dto.cvUrl !== undefined && dto.cvUrl !== existing.cvUrl;
+      if (changingIdDoc || changingCv) {
+        throw new BadRequestException(
+          'Verified mentors cannot modify KYC documents (ID document or CV) directly. Contact support for re-verification.',
+        );
+      }
+    }
+
     const profile = await this.prisma.mentorProfile.update({
       where: { userId },
       data: {
@@ -289,6 +302,25 @@ export class ApplicationsService {
 
     if (!dto.confirmed) {
       throw new BadRequestException('You must confirm before submitting');
+    }
+
+    const missingFields: string[] = [];
+    if (!profile.fullName || !profile.fullName.trim()) {
+      missingFields.push('fullName');
+    }
+    if (!profile.title || !profile.title.trim()) {
+      missingFields.push('title');
+    }
+    if (!profile.bio || !profile.bio.trim()) {
+      missingFields.push('bio');
+    }
+    if (!profile.areasOfExpertise || profile.areasOfExpertise.length === 0) {
+      missingFields.push('areasOfExpertise');
+    }
+    if (missingFields.length > 0) {
+      throw new BadRequestException(
+        `Please complete required profile fields before submitting: ${missingFields.join(', ')}`,
+      );
     }
 
     const updated = await this.prisma.mentorProfile.update({

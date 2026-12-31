@@ -3,14 +3,29 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  Logger,
 } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import {
+  BookingStatus,
+  MentorshipApplicationStatus,
+  MentorshipStatus,
+  NotificationType,
+} from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 
 type MentorshipRole = 'mentee' | 'mentor';
 
+const APPLICATION_EXPIRY_DAYS = 14;
+const UNPAID_INTRO_EXPIRY_DAYS = 30;
+const AUTO_EXPIRE_REASON =
+  'Automatically expired after 30 days without payment';
+
 @Injectable()
 export class LifecycleService {
+  private readonly logger = new Logger(LifecycleService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly eventEmitter: EventEmitter2,
@@ -30,23 +45,20 @@ export class LifecycleService {
   async getMentorship(
     mentorshipId: string,
     userId: string,
-    role: MentorshipRole,
+    _role?: MentorshipRole,
   ) {
-    let whereCondition: { id: string; menteeId?: string; mentorId?: string };
-
-    if (role === 'mentee') {
-      whereCondition = { id: mentorshipId, menteeId: userId };
-    } else {
-      const mentorProfileId = await this.getMentorProfileId(userId);
-      whereCondition = { id: mentorshipId, mentorId: mentorProfileId };
-    }
-
-    const mentorship = await this.prisma.mentorship.findFirst({
-      where: whereCondition,
+    const mentorship = await this.prisma.mentorship.findUnique({
+      where: { id: mentorshipId },
       include: {
         mentee: { select: { id: true, email: true } },
         mentor: {
-          select: { id: true, fullName: true, title: true, company: true },
+          select: {
+            id: true,
+            userId: true,
+            fullName: true,
+            title: true,
+            company: true,
+          },
         },
         plan: {
           select: { id: true, title: true, priceAmount: true, currency: true },
@@ -65,7 +77,10 @@ export class LifecycleService {
       },
     });
 
-    if (!mentorship) {
+    if (
+      !mentorship ||
+      (mentorship.menteeId !== userId && mentorship.mentor?.userId !== userId)
+    ) {
       throw new NotFoundException('Mentorship not found');
     }
 
@@ -149,7 +164,7 @@ export class LifecycleService {
   async activateMentorship(
     mentorshipId: string,
     userId: string,
-    role: MentorshipRole,
+    role?: MentorshipRole,
     skipPaymentCheck = false,
   ) {
     const mentorship = await this.getMentorship(mentorshipId, userId, role);
@@ -196,7 +211,7 @@ export class LifecycleService {
   async completeMentorship(
     mentorshipId: string,
     userId: string,
-    role: MentorshipRole,
+    role?: MentorshipRole,
   ) {
     const mentorship = await this.getMentorship(mentorshipId, userId, role);
 
@@ -226,7 +241,7 @@ export class LifecycleService {
   async cancelMentorship(
     mentorshipId: string,
     userId: string,
-    role: MentorshipRole,
+    role?: MentorshipRole,
     reason?: string,
   ) {
     const mentorship = await this.getMentorship(mentorshipId, userId, role);
@@ -241,13 +256,35 @@ export class LifecycleService {
       );
     }
 
-    const updated = await this.prisma.mentorship.update({
-      where: { id: mentorshipId },
-      data: {
-        status: 'CANCELLED',
-        cancellationReason: reason ?? null,
-        endedAt: new Date(),
-      },
+    const actualCancelledBy: MentorshipRole =
+      mentorship.mentor?.userId === userId ? 'mentor' : 'mentee';
+    const now = new Date();
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const cancelled = await tx.mentorship.update({
+        where: { id: mentorshipId },
+        data: {
+          status: 'CANCELLED',
+          cancellationReason: reason ?? null,
+          endedAt: now,
+        },
+      });
+
+      await tx.booking.updateMany({
+        where: {
+          mentorshipId,
+          status: BookingStatus.SCHEDULED,
+          scheduledAt: { gte: now },
+        },
+        data: {
+          status: BookingStatus.CANCELLED,
+          cancellationReason: reason ?? 'Mentorship cancelled',
+          cancelledBy: actualCancelledBy,
+          cancelledAt: now,
+        },
+      });
+
+      return cancelled;
     });
 
     this.eventEmitter.emit('mentorship.cancelled', {
@@ -255,7 +292,7 @@ export class LifecycleService {
       menteeId: updated.menteeId,
       mentorId: updated.mentorId,
       reason,
-      cancelledBy: role,
+      cancelledBy: actualCancelledBy,
     });
 
     return { data: updated };
@@ -263,6 +300,10 @@ export class LifecycleService {
 
   async pauseMentorship(mentorshipId: string, userId: string) {
     const mentorship = await this.getMentorship(mentorshipId, userId, 'mentor');
+
+    if (mentorship.mentor?.userId !== userId) {
+      throw new ForbiddenException('Only the mentor can pause this mentorship');
+    }
 
     if (mentorship.status !== 'ACTIVE') {
       throw new BadRequestException(
@@ -285,6 +326,12 @@ export class LifecycleService {
 
   async resumeMentorship(mentorshipId: string, userId: string) {
     const mentorship = await this.getMentorship(mentorshipId, userId, 'mentor');
+
+    if (mentorship.mentor?.userId !== userId) {
+      throw new ForbiddenException(
+        'Only the mentor can resume this mentorship',
+      );
+    }
 
     if (mentorship.status !== 'PAUSED') {
       throw new BadRequestException(
@@ -333,6 +380,12 @@ export class LifecycleService {
       );
     }
 
+    if (mentorship.status !== 'ACTIVE') {
+      throw new BadRequestException(
+        `Cannot update learning goals for a mentorship with status '${mentorship.status}'. Only ACTIVE mentorships allow goal updates.`,
+      );
+    }
+
     if (!mentorship.mentee.menteeProfile) {
       throw new NotFoundException('Mentee profile not found');
     }
@@ -371,5 +424,157 @@ export class LifecycleService {
         completedGoals: updatedProfile.completedGoals,
       },
     };
+  }
+
+  /**
+   * Hourly cron job to expire stale mentorship applications (PENDING > 14 days)
+   * and unpaid INTRO mentorships (> 30 days with zero SUCCESS payments).
+   */
+  @Cron(CronExpression.EVERY_HOUR)
+  async expireStaleMentorshipsAndApplications(): Promise<{
+    expiredApplications: number;
+    expiredMentorships: number;
+  }> {
+    const now = new Date();
+    let expiredApplications = 0;
+    let expiredMentorships = 0;
+
+    try {
+      // 1. Mark PENDING applications older than 14 days as WITHDRAWN and notify mentee
+      const applicationCutoff = new Date(
+        now.getTime() - APPLICATION_EXPIRY_DAYS * 24 * 60 * 60 * 1000,
+      );
+
+      const staleApplications =
+        await this.prisma.mentorshipApplication.findMany({
+          where: {
+            status: MentorshipApplicationStatus.PENDING,
+            createdAt: { lt: applicationCutoff },
+          },
+          select: {
+            id: true,
+            menteeId: true,
+            mentorId: true,
+            mentor: { select: { fullName: true } },
+            plan: { select: { title: true } },
+          },
+        });
+
+      for (const app of staleApplications) {
+        const updated = await this.prisma.mentorshipApplication.updateMany({
+          where: {
+            id: app.id,
+            status: MentorshipApplicationStatus.PENDING,
+          },
+          data: {
+            status: MentorshipApplicationStatus.WITHDRAWN,
+          },
+        });
+
+        if (updated.count > 0) {
+          expiredApplications += 1;
+          try {
+            const mentorName = app.mentor?.fullName || 'the mentor';
+            const planTitle = app.plan?.title || 'mentorship plan';
+            await this.prisma.notification.create({
+              data: {
+                userId: app.menteeId,
+                type: NotificationType.SYSTEM,
+                title: 'Mentorship Application Expired',
+                message: `Your application to ${mentorName} (${planTitle}) was automatically withdrawn after ${APPLICATION_EXPIRY_DAYS} days without a response.`,
+                data: {
+                  applicationId: app.id,
+                  mentorId: app.mentorId,
+                },
+              },
+            });
+          } catch (notifErr: any) {
+            this.logger.warn(
+              `Failed to create expiry notification for application ${app.id}: ${notifErr?.message}`,
+            );
+          }
+        }
+      }
+
+      // 2. Cancel unpaid INTRO mentorships older than 30 days (zero SUCCESS payments)
+      const mentorshipCutoff = new Date(
+        now.getTime() - UNPAID_INTRO_EXPIRY_DAYS * 24 * 60 * 60 * 1000,
+      );
+
+      const staleMentorships = await this.prisma.mentorship.findMany({
+        where: {
+          status: MentorshipStatus.INTRO,
+          createdAt: { lt: mentorshipCutoff },
+          payments: {
+            none: {
+              status: 'SUCCESS',
+            },
+          },
+        },
+        select: {
+          id: true,
+          menteeId: true,
+          mentorId: true,
+        },
+      });
+
+      for (const mentorship of staleMentorships) {
+        const cancelledCount = await this.prisma.$transaction(async (tx) => {
+          const result = await tx.mentorship.updateMany({
+            where: {
+              id: mentorship.id,
+              status: MentorshipStatus.INTRO,
+            },
+            data: {
+              status: MentorshipStatus.CANCELLED,
+              cancellationReason: AUTO_EXPIRE_REASON,
+              endedAt: now,
+            },
+          });
+
+          if (result.count > 0) {
+            await tx.booking.updateMany({
+              where: {
+                mentorshipId: mentorship.id,
+                status: BookingStatus.SCHEDULED,
+                scheduledAt: { gte: now },
+              },
+              data: {
+                status: BookingStatus.CANCELLED,
+                cancellationReason: AUTO_EXPIRE_REASON,
+                cancelledBy: 'system',
+                cancelledAt: now,
+              },
+            });
+          }
+
+          return result.count;
+        });
+
+        if (cancelledCount > 0) {
+          expiredMentorships += 1;
+          this.eventEmitter.emit('mentorship.cancelled', {
+            mentorshipId: mentorship.id,
+            menteeId: mentorship.menteeId,
+            mentorId: mentorship.mentorId,
+            reason: AUTO_EXPIRE_REASON,
+            cancelledBy: 'system',
+          });
+        }
+      }
+
+      if (expiredApplications > 0 || expiredMentorships > 0) {
+        this.logger.log(
+          `Stale mentorship cleanup completed: withdrawnApplications=${expiredApplications}, cancelledUnpaidIntroMentorships=${expiredMentorships}`,
+        );
+      }
+    } catch (err: any) {
+      this.logger.error(
+        `Error during expireStaleMentorshipsAndApplications cron: ${err?.message}`,
+        err?.stack,
+      );
+    }
+
+    return { expiredApplications, expiredMentorships };
   }
 }

@@ -2,9 +2,15 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { PrismaService } from '../../../common/prisma/prisma.service';
-import { DisputeStatus, DisputeReason, Prisma } from '@prisma/client';
+import {
+  DisputeStatus,
+  DisputeReason,
+  NotificationType,
+  Prisma,
+} from '@prisma/client';
 
 export interface GetDisputesFilter {
   page?: number;
@@ -280,35 +286,90 @@ export class DisputesService {
   }
 
   async createDispute(userId: string, dto: CreateDisputeDto) {
-    if (!dto.title || !dto.description) {
+    if (!dto.title?.trim() || !dto.description?.trim()) {
       throw new BadRequestException('Title and description are required');
     }
 
-    let targetUserId = dto.targetUserId;
+    let resolvedTargetUserId = dto.targetUserId;
+    let resolvedMentorshipId = dto.mentorshipId || null;
 
-    // If booking provided, resolve target user if not specified
-    if (dto.bookingId && !targetUserId) {
+    // Verify caller is actually a party to the referenced booking (prevents IDOR)
+    if (dto.bookingId) {
       const booking = await this.prisma.booking.findUnique({
         where: { id: dto.bookingId },
         include: { mentor: { select: { userId: true } } },
       });
-      if (booking) {
-        if (booking.menteeId === userId) {
-          targetUserId = booking.mentor.userId;
-        } else if (booking.mentor.userId === userId) {
-          targetUserId = booking.menteeId;
-        }
+
+      if (!booking) {
+        throw new NotFoundException(
+          `Booking with ID ${dto.bookingId} not found`,
+        );
       }
+
+      const isMentee = booking.menteeId === userId;
+      const isMentor = booking.mentor.userId === userId;
+      if (!isMentee && !isMentor) {
+        throw new ForbiddenException(
+          'You are not authorized to open a dispute for a booking you are not part of',
+        );
+      }
+
+      if (dto.mentorshipId && booking.mentorshipId !== dto.mentorshipId) {
+        throw new BadRequestException(
+          'Referenced booking does not belong to the specified mentorship',
+        );
+      }
+
+      resolvedMentorshipId = booking.mentorshipId;
+      const otherPartyId = isMentee ? booking.mentor.userId : booking.menteeId;
+      if (resolvedTargetUserId && resolvedTargetUserId !== otherPartyId) {
+        throw new ForbiddenException(
+          'Target user must be the other party to this booking',
+        );
+      }
+      resolvedTargetUserId = otherPartyId;
+    }
+
+    // Verify caller is actually a party to the referenced mentorship (prevents IDOR)
+    if (dto.mentorshipId) {
+      const mentorship = await this.prisma.mentorship.findUnique({
+        where: { id: dto.mentorshipId },
+        include: { mentor: { select: { userId: true } } },
+      });
+
+      if (!mentorship) {
+        throw new NotFoundException(
+          `Mentorship with ID ${dto.mentorshipId} not found`,
+        );
+      }
+
+      const isMentee = mentorship.menteeId === userId;
+      const isMentor = mentorship.mentor.userId === userId;
+      if (!isMentee && !isMentor) {
+        throw new ForbiddenException(
+          'You are not authorized to open a dispute for a mentorship you are not part of',
+        );
+      }
+
+      const otherPartyId = isMentee
+        ? mentorship.mentor.userId
+        : mentorship.menteeId;
+      if (resolvedTargetUserId && resolvedTargetUserId !== otherPartyId) {
+        throw new ForbiddenException(
+          'Target user must be the other party to this mentorship',
+        );
+      }
+      resolvedTargetUserId = otherPartyId;
     }
 
     const dispute = await this.prisma.dispute.create({
       data: {
         raisedById: userId,
-        targetUserId,
+        targetUserId: resolvedTargetUserId || null,
         bookingId: dto.bookingId || null,
-        mentorshipId: dto.mentorshipId || null,
-        title: dto.title,
-        description: dto.description,
+        mentorshipId: resolvedMentorshipId,
+        title: dto.title.trim(),
+        description: dto.description.trim(),
         reason: dto.reason || DisputeReason.OTHER,
         status: DisputeStatus.OPEN,
       },
@@ -328,32 +389,108 @@ export class DisputesService {
     dto: ResolveDisputeDto,
     ipAddress?: string,
   ) {
-    const dispute = await this.prisma.dispute.findUnique({
-      where: { id },
-    });
-
-    if (!dispute) {
-      throw new NotFoundException(`Dispute with ID ${id} not found`);
+    if (
+      dto.refundAmount !== undefined &&
+      (!Number.isInteger(dto.refundAmount) || dto.refundAmount < 0)
+    ) {
+      throw new BadRequestException(
+        'Refund amount must be a non-negative whole integer',
+      );
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
-      const updatedDispute = await tx.dispute.update({
+      const dispute = await tx.dispute.findUnique({
         where: { id },
-        data: {
-          status: dto.status,
-          resolutionNotes: dto.resolutionNotes,
-          refundAmount: dto.refundAmount ? BigInt(dto.refundAmount) : null,
-          resolvedAt: new Date(),
+        include: {
+          booking: {
+            select: { id: true, mentorshipId: true },
+          },
         },
       });
 
-      // If refunded, update booking status if exists
-      if (dto.status === DisputeStatus.RESOLVED_REFUNDED && dispute.bookingId) {
-        await tx.booking.update({
-          where: { id: dispute.bookingId },
-          data: { status: 'CANCELLED' },
-        });
+      if (!dispute) {
+        throw new NotFoundException(`Dispute with ID ${id} not found`);
       }
+
+      if (
+        dispute.status !== DisputeStatus.OPEN &&
+        dispute.status !== DisputeStatus.UNDER_REVIEW
+      ) {
+        throw new BadRequestException(
+          `Cannot resolve dispute: dispute is already in terminal status '${dispute.status}'`,
+        );
+      }
+
+      const resolvedAt = new Date();
+      const updateResult = await tx.dispute.updateMany({
+        where: {
+          id,
+          status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] },
+        },
+        data: {
+          status: dto.status,
+          resolutionNotes: dto.resolutionNotes,
+          refundAmount:
+            dto.refundAmount !== undefined ? BigInt(dto.refundAmount) : null,
+          resolvedAt,
+        },
+      });
+
+      if (updateResult.count !== 1) {
+        throw new BadRequestException(
+          'Dispute has already been resolved or closed',
+        );
+      }
+
+      let refundedPaymentsCount = 0;
+
+      // If refunded, cancel booking (if any) and mark mentorship's SUCCESS payment(s) as REFUNDED
+      if (dto.status === DisputeStatus.RESOLVED_REFUNDED) {
+        if (dispute.bookingId) {
+          await tx.booking.update({
+            where: { id: dispute.bookingId },
+            data: { status: 'CANCELLED' },
+          });
+        }
+
+        const mentorshipIdToRefund =
+          dispute.mentorshipId || dispute.booking?.mentorshipId || null;
+
+        if (mentorshipIdToRefund) {
+          const paymentRefundRes = await tx.payment.updateMany({
+            where: {
+              mentorshipId: mentorshipIdToRefund,
+              status: 'SUCCESS',
+            },
+            data: {
+              status: 'REFUNDED',
+            },
+          });
+          refundedPaymentsCount = paymentRefundRes.count;
+        }
+      }
+
+      // Notify dispute parties with DISPUTE_UPDATE notification
+      const partyIds = new Set<string>([dispute.raisedById]);
+      if (dispute.targetUserId) {
+        partyIds.add(dispute.targetUserId);
+      }
+
+      const statusLabel = dto.status.replace(/_/g, ' ');
+      await tx.notification.createMany({
+        data: Array.from(partyIds).map((uid) => ({
+          userId: uid,
+          type: NotificationType.DISPUTE_UPDATE,
+          title: `Dispute Update: ${statusLabel}`,
+          message: `Dispute "${dispute.title}" has been updated to ${statusLabel}.${dto.resolutionNotes ? ` Notes: ${dto.resolutionNotes}` : ''}`,
+          data: {
+            disputeId: dispute.id,
+            status: dto.status,
+            refundAmount: dto.refundAmount ?? null,
+          },
+          isRead: false,
+        })),
+      });
 
       // Record audit log
       await tx.adminAuditLog.create({
@@ -364,7 +501,8 @@ export class DisputesService {
           details: {
             targetType: 'DISPUTE',
             resolutionNotes: dto.resolutionNotes,
-            refundAmount: dto.refundAmount,
+            refundAmount: dto.refundAmount ?? null,
+            refundedPaymentsCount,
             previousStatus: dispute.status,
             newStatus: dto.status,
           },
@@ -372,7 +510,7 @@ export class DisputesService {
         },
       });
 
-      return updatedDispute;
+      return tx.dispute.findUniqueOrThrow({ where: { id } });
     });
 
     return {

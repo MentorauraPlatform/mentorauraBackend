@@ -6,6 +6,7 @@ import {
   Delete,
   Body,
   Param,
+  ParseUUIDPipe,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -30,7 +31,7 @@ export class ApplicationsController {
   constructor(private readonly applicationsService: ApplicationsService) {}
 
   @Post('mentorships/apply')
-  @Roles(Role.MENTEE)
+  @Roles(Role.MENTEE, Role.MENTOR)
   @ApiOperation({ summary: 'Apply to a mentorship plan' })
   @ApiBearerAuth('access-token')
   @ApiResponse({ status: 201, description: 'Application submitted' })
@@ -44,7 +45,7 @@ export class ApplicationsController {
   }
 
   @Get('mentorships/applications/mine')
-  @Roles(Role.MENTEE)
+  @Roles(Role.MENTEE, Role.MENTOR)
   @ApiOperation({ summary: 'Get current mentee applications' })
   @ApiBearerAuth('access-token')
   @ApiResponse({ status: 200, description: 'Applications retrieved' })
@@ -69,7 +70,7 @@ export class ApplicationsController {
   @ApiResponse({ status: 404, description: 'Application not found' })
   acceptApplication(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.applicationsService.acceptApplication(user.userId, id);
   }
@@ -82,20 +83,20 @@ export class ApplicationsController {
   @ApiResponse({ status: 404, description: 'Application not found' })
   rejectApplication(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.applicationsService.rejectApplication(user.userId, id);
   }
 
   @Delete('mentorships/applications/:id')
-  @Roles(Role.MENTEE)
+  @Roles(Role.MENTEE, Role.MENTOR)
   @ApiOperation({ summary: 'Withdraw an application' })
   @ApiBearerAuth('access-token')
   @ApiResponse({ status: 200, description: 'Application withdrawn' })
   @ApiResponse({ status: 404, description: 'Application not found' })
   withdrawApplication(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.applicationsService.withdrawApplication(user.userId, id);
   }

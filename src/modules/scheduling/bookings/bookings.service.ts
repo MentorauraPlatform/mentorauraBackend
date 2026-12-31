@@ -8,14 +8,20 @@ import {
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { randomBytes } from 'crypto';
 import { PrismaService } from '../../../common/prisma/prisma.service';
-import { Prisma, BookingStatus } from '@prisma/client';
+import { Prisma, BookingStatus, NotificationType } from '@prisma/client';
 import {
   CreateBookingDto,
   CancelBookingDto,
   NoShowBookingDto,
+  RescheduleBookingDto,
+  UpdateSessionNotesDto,
 } from './dto/booking.dto';
 import { CalendarService } from '../calendar/calendar.service';
+
+const MAX_BOOKING_HORIZON_DAYS = 60;
+const MIN_ADVANCE_NOTICE_MS = 2 * 60 * 60 * 1000;
 
 @Injectable()
 export class BookingsService {
@@ -41,71 +47,38 @@ export class BookingsService {
     },
   };
 
-  /**
-   * Create a new booking slot
-   */
-  async createBooking(menteeId: string, dto: CreateBookingDto) {
-    const mentorship = await this.prisma.mentorship.findUnique({
-      where: { id: dto.mentorshipId },
-      include: {
-        plan: true,
-        mentor: {
-          include: {
-            user: { select: { email: true } },
-          },
-        },
-        mentee: {
-          include: {
-            menteeProfile: { select: { fullName: true } },
-          },
-        },
-      },
-    });
-
-    if (!mentorship) {
-      throw new NotFoundException('Mentorship not found');
-    }
-
-    if (mentorship.menteeId !== menteeId) {
-      throw new ForbiddenException(
-        'You are not authorized to book this mentorship',
-      );
-    }
-
-    if (mentorship.status !== 'INTRO' && mentorship.status !== 'ACTIVE') {
-      throw new BadRequestException('Mentorship is not open for booking');
-    }
-
-    if (
-      !mentorship.mentor.isVerified ||
-      mentorship.mentor.onboardingStatus !== 'COMPLETE'
-    ) {
-      throw new BadRequestException(
-        'Mentor is not currently verified or available for bookings',
-      );
-    }
-
-    const scheduledAt = new Date(dto.scheduledAt);
+  private validateBookingTiming(scheduledAt: Date): void {
     if (isNaN(scheduledAt.getTime())) {
       throw new BadRequestException('Invalid scheduledAt datetime');
     }
 
-    // Advance notice enforcement: at least 2 hours in advance
-    const minNoticeMs = 2 * 60 * 60 * 1000;
-    if (scheduledAt.getTime() < Date.now() + minNoticeMs) {
+    const nowMs = Date.now();
+    if (scheduledAt.getTime() < nowMs + MIN_ADVANCE_NOTICE_MS) {
       throw new BadRequestException(
         'Bookings must be scheduled at least 2 hours in advance to give mentors sufficient preparation time.',
       );
     }
 
-    // Check blackout dates (both UTC date and mentor's timezone local date)
-    const rawAvail =
-      (mentorship.mentor.availability as Record<string, any> | null) ?? null;
+    const maxHorizonMs = MAX_BOOKING_HORIZON_DAYS * 24 * 60 * 60 * 1000;
+    if (scheduledAt.getTime() > nowMs + maxHorizonMs) {
+      throw new BadRequestException(
+        `Bookings cannot be scheduled more than ${MAX_BOOKING_HORIZON_DAYS} days in advance.`,
+      );
+    }
+  }
+
+  private async validateAgainstMentorSchedule(
+    mentorId: string,
+    rawAvail: Record<string, any> | null,
+    scheduledAt: Date,
+    durationMinutes: number,
+  ): Promise<void> {
     const mentorTimezone =
       (rawAvail &&
         typeof rawAvail.timezone === 'string' &&
-        rawAvail.timezone) ||
+        rawAvail.timezone.trim()) ||
       'UTC';
+
     let mentorLocalDateStr = scheduledAt.toISOString().split('T')[0];
     try {
       mentorLocalDateStr = new Intl.DateTimeFormat('en-CA', {
@@ -117,11 +90,12 @@ export class BookingsService {
     } catch {
       // Fallback to UTC date string
     }
+
     const utcDateOnly = new Date(scheduledAt.toISOString().split('T')[0]);
     const localDateOnly = new Date(mentorLocalDateStr);
     const isBlackedOut = await this.prisma.blackoutDate.findFirst({
       where: {
-        mentorProfileId: mentorship.mentorId,
+        mentorProfileId: mentorId,
         date: { in: [utcDateOnly, localDateOnly] },
       },
     });
@@ -132,9 +106,6 @@ export class BookingsService {
       );
     }
 
-    const durationMinutes = dto.durationMinutes ?? 60;
-
-    // Validate against mentor's configured recurring availability windows if configured
     if (rawAvail && typeof rawAvail === 'object') {
       const normalizedWindows: Array<{
         day: string;
@@ -157,6 +128,7 @@ export class BookingsService {
         sunday: 'sunday',
         sun: 'sunday',
       };
+
       if (Array.isArray(rawAvail.slots)) {
         for (const s of rawAvail.slots) {
           if (s && s.day && s.startTime && s.endTime) {
@@ -212,7 +184,7 @@ export class BookingsService {
             timeZone: mentorTimezone,
             hour: '2-digit',
             minute: '2-digit',
-            hour12: false,
+            hourCycle: 'h23',
           }).formatToParts(scheduledAt);
           const h =
             Number(parts.find((p) => p.type === 'hour')?.value ?? 0) % 24;
@@ -240,40 +212,100 @@ export class BookingsService {
         }
       }
     }
+  }
 
-    const mentorEmail = mentorship.mentor?.user?.email || '';
-    const menteeEmail = mentorship.mentee?.email || '';
-    const mentorName = mentorship.mentor?.fullName || 'Mentor';
-    const menteeName =
-      mentorship.mentee?.menteeProfile?.fullName ||
-      menteeEmail.split('@')[0] ||
-      'Mentee';
-    const planTitle =
-      mentorship.plan?.title ||
-      (mentorship.status === 'INTRO'
-        ? 'Complimentary Intro Session'
-        : 'Mentorship Session');
+  private async provisionMeetingWithFallback(params: {
+    summary: string;
+    description: string;
+    startTime: Date;
+    durationMinutes: number;
+    mentorEmail: string;
+    menteeEmail: string;
+    mentorName: string;
+    menteeName: string;
+  }): Promise<{ meetingLink: string; calendarEventId: string | null }> {
+    try {
+      const result = await this.calendarService.createMeeting(params);
+      return {
+        meetingLink: result.meetingLink,
+        calendarEventId: result.calendarEventId ?? null,
+      };
+    } catch (err: any) {
+      this.logger.warn(
+        `Calendar provisioning failed after booking commit; falling back to Jitsi: ${err?.message}`,
+      );
+      return {
+        meetingLink: `https://meet.jit.si/mentoraura-${randomBytes(16).toString('hex')}`,
+        calendarEventId: null,
+      };
+    }
+  }
 
-    const meetingResult = await this.calendarService.createMeeting({
-      summary: `Mentorship: ${mentorName} & ${menteeName} (${planTitle})`,
-      description: `1-on-1 Mentorship session on MentorAura.\nPlan: ${planTitle}\nMentor: ${mentorName} (${mentorEmail})\nMentee: ${menteeName} (${menteeEmail})`,
-      startTime: scheduledAt,
-      durationMinutes,
-      mentorEmail,
-      menteeEmail,
-      mentorName,
-      menteeName,
+  /**
+   * Create a new booking slot
+   */
+  async createBooking(menteeId: string, dto: CreateBookingDto) {
+    const mentorship = await this.prisma.mentorship.findUnique({
+      where: { id: dto.mentorshipId },
+      include: {
+        plan: true,
+        mentor: {
+          include: {
+            user: { select: { email: true, isActive: true } },
+          },
+        },
+        mentee: {
+          include: {
+            menteeProfile: { select: { fullName: true } },
+          },
+        },
+      },
     });
 
-    const meetingLink = meetingResult.meetingLink;
+    if (!mentorship) {
+      throw new NotFoundException('Mentorship not found');
+    }
+
+    if (mentorship.menteeId !== menteeId) {
+      throw new ForbiddenException(
+        'You are not authorized to book this mentorship',
+      );
+    }
+
+    if (mentorship.status !== 'INTRO' && mentorship.status !== 'ACTIVE') {
+      throw new BadRequestException('Mentorship is not open for booking');
+    }
+
+    if (
+      !mentorship.mentor.isVerified ||
+      mentorship.mentor.onboardingStatus !== 'COMPLETE' ||
+      !mentorship.mentor.user?.isActive
+    ) {
+      throw new BadRequestException(
+        'Mentor is not currently verified or available for bookings',
+      );
+    }
+
+    const scheduledAt = new Date(dto.scheduledAt);
+    this.validateBookingTiming(scheduledAt);
+
+    const durationMinutes = dto.durationMinutes ?? 60;
+    const rawAvail =
+      (mentorship.mentor.availability as Record<string, any> | null) ?? null;
+    await this.validateAgainstMentorSchedule(
+      mentorship.mentorId,
+      rawAvail,
+      scheduledAt,
+      durationMinutes,
+    );
 
     let booking;
     try {
       booking = await this.prisma.$transaction(async (tx) => {
-        // Acquire row lock on mentor profile to serialize concurrent booking attempts for the same mentor
+        // Lock mentor_profiles first, then mentee's users row (deterministic table order) to prevent double-booking
         await tx.$queryRaw`SELECT id FROM mentor_profiles WHERE id = ${mentorship.mentorId}::uuid FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${menteeId}::uuid FOR UPDATE`;
 
-        // Check for overlapping non-cancelled bookings within +/- 4 hours
         const windowStart = new Date(
           scheduledAt.getTime() - 4 * 60 * 60 * 1000,
         );
@@ -394,41 +426,20 @@ export class BookingsService {
           }
         }
 
-        const newBooking = await tx.booking.create({
+        return tx.booking.create({
           data: {
             mentorshipId: mentorship.id,
             mentorId: mentorship.mentorId,
             menteeId,
             scheduledAt,
             durationMinutes,
-            meetingLink,
             status: BookingStatus.SCHEDULED,
           },
           include: {
             mentorship: { include: this.safeMentorshipInclude },
           },
         });
-
-        return newBooking;
       });
-
-      // Mirror into Session entity outside the transaction so a failure never aborts the PostgreSQL transaction
-      await this.prisma.session
-        .create({
-          data: {
-            id: booking.id,
-            mentorshipId: mentorship.id,
-            mentorId: mentorship.mentorId,
-            menteeId,
-            scheduledAt,
-            durationMinutes,
-            status: BookingStatus.SCHEDULED,
-            meetingLink,
-          },
-        })
-        .catch((err) => {
-          this.logger.debug(`Session mirror creation notice: ${err?.message}`);
-        });
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -441,6 +452,58 @@ export class BookingsService {
       throw error;
     }
 
+    // Provision meeting link AFTER DB commit so failed bookings never leave orphaned calendar events
+    const mentorEmail = mentorship.mentor?.user?.email || '';
+    const menteeEmail = mentorship.mentee?.email || '';
+    const mentorName = mentorship.mentor?.fullName || 'Mentor';
+    const menteeName =
+      mentorship.mentee?.menteeProfile?.fullName ||
+      menteeEmail.split('@')[0] ||
+      'Mentee';
+    const planTitle =
+      mentorship.plan?.title ||
+      (mentorship.status === 'INTRO'
+        ? 'Complimentary Intro Session'
+        : 'Mentorship Session');
+
+    const { meetingLink, calendarEventId } =
+      await this.provisionMeetingWithFallback({
+        summary: `Mentorship: ${mentorName} & ${menteeName} (${planTitle})`,
+        description: `1-on-1 Mentorship session on MentorAura.\nPlan: ${planTitle}\nMentor: ${mentorName} (${mentorEmail})\nMentee: ${menteeName} (${menteeEmail})`,
+        startTime: scheduledAt,
+        durationMinutes,
+        mentorEmail,
+        menteeEmail,
+        mentorName,
+        menteeName,
+      });
+
+    booking = await this.prisma.booking.update({
+      where: { id: booking.id },
+      data: { meetingLink, calendarEventId },
+      include: {
+        mentorship: { include: this.safeMentorshipInclude },
+      },
+    });
+
+    // Mirror into Session entity outside the transaction
+    await this.prisma.session
+      .create({
+        data: {
+          id: booking.id,
+          mentorshipId: mentorship.id,
+          mentorId: mentorship.mentorId,
+          menteeId,
+          scheduledAt,
+          durationMinutes,
+          status: BookingStatus.SCHEDULED,
+          meetingLink,
+        },
+      })
+      .catch((err) => {
+        this.logger.debug(`Session mirror creation notice: ${err?.message}`);
+      });
+
     this.eventEmitter.emit('mentorship.booking.confirmed', {
       bookingId: booking.id,
       mentorshipId: booking.mentorshipId,
@@ -452,6 +515,262 @@ export class BookingsService {
     });
 
     return { data: booking };
+  }
+
+  /**
+   * Reschedule a scheduled booking with full availability, conflict check, lock, and calendar update
+   */
+  async rescheduleBooking(
+    bookingId: string,
+    userId: string,
+    dto: RescheduleBookingDto,
+  ) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        mentorship: { include: { plan: true } },
+        mentor: {
+          include: {
+            user: { select: { id: true, email: true, isActive: true } },
+          },
+        },
+        mentee: {
+          include: { menteeProfile: { select: { fullName: true } } },
+        },
+      },
+    });
+
+    if (!booking) {
+      throw new NotFoundException('Booking not found');
+    }
+
+    const isMentee = booking.menteeId === userId;
+    const isMentor = booking.mentor.userId === userId;
+    if (!isMentee && !isMentor) {
+      throw new ForbiddenException(
+        'You are not authorized to reschedule this booking',
+      );
+    }
+
+    if (booking.status !== BookingStatus.SCHEDULED) {
+      throw new BadRequestException(
+        'Only scheduled bookings can be rescheduled',
+      );
+    }
+
+    if (
+      !booking.mentor.isVerified ||
+      booking.mentor.onboardingStatus !== 'COMPLETE' ||
+      !booking.mentor.user?.isActive
+    ) {
+      throw new BadRequestException(
+        'Mentor is not currently available for rescheduling',
+      );
+    }
+
+    const newScheduledAt = new Date(dto.scheduledAt);
+    this.validateBookingTiming(newScheduledAt);
+
+    const newDuration = dto.durationMinutes ?? booking.durationMinutes ?? 60;
+    const rawAvail =
+      (booking.mentor.availability as Record<string, any> | null) ?? null;
+    await this.validateAgainstMentorSchedule(
+      booking.mentorId,
+      rawAvail,
+      newScheduledAt,
+      newDuration,
+    );
+
+    const oldCalendarEventId = booking.calendarEventId;
+    const oldScheduledAt = booking.scheduledAt;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM mentor_profiles WHERE id = ${booking.mentorId}::uuid FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${booking.menteeId}::uuid FOR UPDATE`;
+
+      const windowStart = new Date(
+        newScheduledAt.getTime() - 4 * 60 * 60 * 1000,
+      );
+      const windowEnd = new Date(
+        newScheduledAt.getTime() + (newDuration + 240) * 60 * 1000,
+      );
+
+      const reqStartMs = newScheduledAt.getTime();
+      const reqEndMs = reqStartMs + newDuration * 60 * 1000;
+
+      const mentorNearby = await tx.booking.findMany({
+        where: {
+          id: { not: bookingId },
+          OR: [
+            { mentorId: booking.mentorId },
+            { mentorId: booking.mentor.userId },
+          ],
+          status: { notIn: [BookingStatus.CANCELLED] },
+          scheduledAt: { gte: windowStart, lte: windowEnd },
+        },
+        select: { id: true, scheduledAt: true, durationMinutes: true },
+      });
+
+      const hasMentorConflict = mentorNearby.some((b) => {
+        const bStart = b.scheduledAt.getTime();
+        const bEnd = bStart + (b.durationMinutes || 60) * 60 * 1000;
+        return bStart < reqEndMs && bEnd > reqStartMs;
+      });
+      if (hasMentorConflict) {
+        throw new ConflictException(
+          'This time slot has already been booked for this mentor. Please select another slot.',
+        );
+      }
+
+      const menteeNearby = await tx.booking.findMany({
+        where: {
+          id: { not: bookingId },
+          menteeId: booking.menteeId,
+          status: { notIn: [BookingStatus.CANCELLED] },
+          scheduledAt: { gte: windowStart, lte: windowEnd },
+        },
+        select: { id: true, scheduledAt: true, durationMinutes: true },
+      });
+
+      const hasMenteeConflict = menteeNearby.some((b) => {
+        const bStart = b.scheduledAt.getTime();
+        const bEnd = bStart + (b.durationMinutes || 60) * 60 * 1000;
+        return bStart < reqEndMs && bEnd > reqStartMs;
+      });
+      if (hasMenteeConflict) {
+        throw new ConflictException(
+          'The mentee already has another session booked at this time.',
+        );
+      }
+
+      const res = await tx.booking.updateMany({
+        where: { id: bookingId, status: BookingStatus.SCHEDULED },
+        data: {
+          scheduledAt: newScheduledAt,
+          durationMinutes: newDuration,
+          reminderSentAt: null,
+        },
+      });
+      if (res.count !== 1) {
+        throw new ConflictException('Booking is no longer in scheduled status');
+      }
+    });
+
+    if (oldCalendarEventId) {
+      void this.calendarService.deleteMeeting(oldCalendarEventId);
+    }
+
+    const mentorEmail = booking.mentor?.user?.email || '';
+    const menteeEmail = booking.mentee?.email || '';
+    const mentorName = booking.mentor?.fullName || 'Mentor';
+    const menteeName =
+      booking.mentee?.menteeProfile?.fullName ||
+      menteeEmail.split('@')[0] ||
+      'Mentee';
+    const planTitle = booking.mentorship?.plan?.title || 'Mentorship Session';
+
+    const { meetingLink, calendarEventId } =
+      await this.provisionMeetingWithFallback({
+        summary: `Mentorship: ${mentorName} & ${menteeName} (${planTitle})`,
+        description: `Rescheduled 1-on-1 Mentorship session on MentorAura.\nPlan: ${planTitle}\nMentor: ${mentorName} (${mentorEmail})\nMentee: ${menteeName} (${menteeEmail})`,
+        startTime: newScheduledAt,
+        durationMinutes: newDuration,
+        mentorEmail,
+        menteeEmail,
+        mentorName,
+        menteeName,
+      });
+
+    const updated = await this.prisma.booking.update({
+      where: { id: bookingId },
+      data: { meetingLink, calendarEventId },
+      include: {
+        mentorship: { include: this.safeMentorshipInclude },
+      },
+    });
+
+    await this.prisma.session
+      .updateMany({
+        where: { id: bookingId },
+        data: {
+          scheduledAt: newScheduledAt,
+          durationMinutes: newDuration,
+          meetingLink,
+        },
+      })
+      .catch(() => null);
+
+    // Notify the other party in-app
+    const recipientUserId = isMentee ? booking.mentor.userId : booking.menteeId;
+    const actorName = isMentee ? menteeName : mentorName;
+    await this.prisma.notification
+      .create({
+        data: {
+          userId: recipientUserId,
+          type: NotificationType.BOOKING_CONFIRMED,
+          title: 'Session Rescheduled',
+          message: `${actorName} rescheduled your session from ${oldScheduledAt.toUTCString()} to ${newScheduledAt.toUTCString()}.`,
+          data: {
+            bookingId: updated.id,
+            mentorshipId: updated.mentorshipId,
+            previousScheduledAt: oldScheduledAt.toISOString(),
+            scheduledAt: newScheduledAt.toISOString(),
+            meetingLink,
+          },
+        },
+      })
+      .catch((err) => {
+        this.logger.warn(
+          `Failed to create reschedule notification: ${err?.message}`,
+        );
+      });
+
+    this.eventEmitter.emit('mentorship.booking.rescheduled', {
+      bookingId: updated.id,
+      mentorshipId: updated.mentorshipId,
+      mentorId: updated.mentorId,
+      menteeId: updated.menteeId,
+      rescheduledBy: isMentee ? 'MENTEE' : 'MENTOR',
+      previousScheduledAt: oldScheduledAt,
+      scheduledAt: newScheduledAt,
+      meetingLink,
+    });
+
+    return { data: updated };
+  }
+
+  /**
+   * Save or update session notes for a booking
+   */
+  async updateSessionNotes(
+    bookingId: string,
+    userId: string,
+    dto: UpdateSessionNotesDto,
+  ) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: { mentor: { select: { userId: true } } },
+    });
+
+    if (!booking) {
+      throw new NotFoundException('Booking not found');
+    }
+
+    if (booking.menteeId !== userId && booking.mentor.userId !== userId) {
+      throw new ForbiddenException(
+        'You are not authorized to update notes for this booking',
+      );
+    }
+
+    const updated = await this.prisma.booking.update({
+      where: { id: bookingId },
+      data: { sessionNotes: dto.sessionNotes },
+      include: {
+        mentorship: { include: this.safeMentorshipInclude },
+      },
+    });
+
+    return { data: updated };
   }
 
   async findMenteeBookings(menteeId: string) {
@@ -562,7 +881,7 @@ export class BookingsService {
   }
 
   /**
-   * Cancel booking with strict notice window policies and audit logging
+   * Cancel booking with atomic status transition and calendar event cleanup
    */
   async cancelBooking(
     bookingId: string,
@@ -591,7 +910,6 @@ export class BookingsService {
       throw new BadRequestException('Only scheduled bookings can be cancelled');
     }
 
-    // Sessions that have already started cannot be cancelled
     if (booking.scheduledAt.getTime() <= Date.now()) {
       throw new BadRequestException(
         'Sessions that have already started or passed cannot be cancelled.',
@@ -606,14 +924,22 @@ export class BookingsService {
     const reasonPrefix = isLateCancellation ? '[Late Cancellation < 24h] ' : '';
     const fullReason = `${reasonPrefix}${dto?.reason || 'Cancelled by user'}`;
 
-    const updated = await this.prisma.booking.update({
-      where: { id: bookingId },
+    const res = await this.prisma.booking.updateMany({
+      where: { id: bookingId, status: BookingStatus.SCHEDULED },
       data: {
         status: BookingStatus.CANCELLED,
         cancellationReason: fullReason,
         cancelledBy,
         cancelledAt: new Date(),
       },
+    });
+
+    if (res.count !== 1) {
+      throw new ConflictException('Booking is no longer in scheduled status');
+    }
+
+    const updated = await this.prisma.booking.findUniqueOrThrow({
+      where: { id: bookingId },
       include: {
         mentorship: { include: this.safeMentorshipInclude },
       },
@@ -621,10 +947,14 @@ export class BookingsService {
 
     await this.prisma.session
       .updateMany({
-        where: { id: bookingId },
+        where: { id: bookingId, status: BookingStatus.SCHEDULED },
         data: { status: BookingStatus.CANCELLED },
       })
       .catch(() => null);
+
+    if (booking.calendarEventId) {
+      void this.calendarService.deleteMeeting(booking.calendarEventId);
+    }
 
     this.eventEmitter.emit('mentorship.booking.cancelled', {
       bookingId: updated.id,
@@ -640,7 +970,7 @@ export class BookingsService {
   }
 
   /**
-   * Explicitly complete a session (can be initiated by mentor or mentee once session starts)
+   * Explicitly complete a session (atomic conditional transition)
    */
   async completeBooking(bookingId: string, userId: string) {
     const booking = await this.prisma.booking.findUnique({
@@ -677,11 +1007,17 @@ export class BookingsService {
       );
     }
 
-    const updated = await this.prisma.booking.update({
+    const res = await this.prisma.booking.updateMany({
+      where: { id: bookingId, status: BookingStatus.SCHEDULED },
+      data: { status: BookingStatus.COMPLETED },
+    });
+
+    if (res.count !== 1) {
+      throw new ConflictException('Booking status has already changed');
+    }
+
+    const updated = await this.prisma.booking.findUniqueOrThrow({
       where: { id: bookingId },
-      data: {
-        status: BookingStatus.COMPLETED,
-      },
       include: {
         mentorship: { include: this.safeMentorshipInclude },
       },
@@ -689,7 +1025,7 @@ export class BookingsService {
 
     await this.prisma.session
       .updateMany({
-        where: { id: bookingId },
+        where: { id: bookingId, status: BookingStatus.SCHEDULED },
         data: { status: BookingStatus.COMPLETED },
       })
       .catch(() => null);
@@ -709,7 +1045,7 @@ export class BookingsService {
   }
 
   /**
-   * Report no-show for a session
+   * Report no-show for a session (atomic conditional transition)
    */
   async reportNoShow(bookingId: string, userId: string, dto: NoShowBookingDto) {
     const booking = await this.prisma.booking.findUnique({
@@ -736,7 +1072,6 @@ export class BookingsService {
       );
     }
 
-    // Must be at least 15 minutes past start time
     const minBufferMs = 15 * 60 * 1000;
     if (booking.scheduledAt.getTime() + minBufferMs > Date.now()) {
       throw new BadRequestException(
@@ -747,14 +1082,22 @@ export class BookingsService {
     const actualReporter = isMentee ? 'MENTEE' : 'MENTOR';
     const reason = `[No-Show reported by ${actualReporter}]: ${dto.reason || 'Did not show up'}`;
 
-    const updated = await this.prisma.booking.update({
-      where: { id: bookingId },
+    const res = await this.prisma.booking.updateMany({
+      where: { id: bookingId, status: BookingStatus.SCHEDULED },
       data: {
         status: BookingStatus.NO_SHOW,
         cancellationReason: reason,
         cancelledBy: actualReporter,
         cancelledAt: new Date(),
       },
+    });
+
+    if (res.count !== 1) {
+      throw new ConflictException('Booking is no longer in scheduled status');
+    }
+
+    const updated = await this.prisma.booking.findUniqueOrThrow({
+      where: { id: bookingId },
       include: {
         mentorship: { include: this.safeMentorshipInclude },
       },
@@ -762,7 +1105,7 @@ export class BookingsService {
 
     await this.prisma.session
       .updateMany({
-        where: { id: bookingId },
+        where: { id: bookingId, status: BookingStatus.SCHEDULED },
         data: { status: BookingStatus.NO_SHOW },
       })
       .catch(() => null);
@@ -780,6 +1123,93 @@ export class BookingsService {
   }
 
   /**
+   * Automated Cron: Sends BOOKING_REMINDER notifications for sessions starting within 60 minutes.
+   */
+  @Cron('0 */15 * * * *')
+  async sendUpcomingSessionReminders() {
+    const now = new Date();
+    const horizon = new Date(now.getTime() + 60 * 60 * 1000);
+
+    const upcoming = await this.prisma.booking.findMany({
+      where: {
+        status: BookingStatus.SCHEDULED,
+        reminderSentAt: null,
+        scheduledAt: { gt: now, lte: horizon },
+      },
+      include: {
+        mentor: { select: { userId: true, fullName: true } },
+        mentee: {
+          select: {
+            id: true,
+            email: true,
+            menteeProfile: { select: { fullName: true } },
+          },
+        },
+      },
+      take: 100,
+    });
+
+    if (upcoming.length === 0) {
+      return;
+    }
+
+    for (const booking of upcoming) {
+      try {
+        const claimed = await this.prisma.booking.updateMany({
+          where: {
+            id: booking.id,
+            status: BookingStatus.SCHEDULED,
+            reminderSentAt: null,
+          },
+          data: { reminderSentAt: new Date() },
+        });
+        if (claimed.count !== 1) {
+          continue;
+        }
+
+        const mentorName = booking.mentor.fullName;
+        const menteeName =
+          booking.mentee.menteeProfile?.fullName ||
+          booking.mentee.email.split('@')[0];
+        const startStr = booking.scheduledAt.toUTCString();
+
+        await this.prisma.notification.createMany({
+          data: [
+            {
+              userId: booking.menteeId,
+              type: NotificationType.BOOKING_REMINDER,
+              title: 'Upcoming Session Reminder',
+              message: `Your session with ${mentorName} starts soon at ${startStr}.`,
+              data: {
+                bookingId: booking.id,
+                mentorshipId: booking.mentorshipId,
+                scheduledAt: booking.scheduledAt.toISOString(),
+                meetingLink: booking.meetingLink,
+              },
+            },
+            {
+              userId: booking.mentor.userId,
+              type: NotificationType.BOOKING_REMINDER,
+              title: 'Upcoming Session Reminder',
+              message: `Your session with ${menteeName} starts soon at ${startStr}.`,
+              data: {
+                bookingId: booking.id,
+                mentorshipId: booking.mentorshipId,
+                scheduledAt: booking.scheduledAt.toISOString(),
+                meetingLink: booking.meetingLink,
+              },
+            },
+          ],
+        });
+      } catch (err: any) {
+        this.logger.error(
+          `Failed to send reminder for booking ${booking.id}: ${err?.message}`,
+        );
+      }
+    }
+  }
+
+  /**
    * Automated Cron Sweeper: Transitions past SCHEDULED sessions to COMPLETED
    * Runs every 10 minutes
    */
@@ -789,7 +1219,6 @@ export class BookingsService {
       'Running session lifecycle sweeper for past scheduled bookings...',
     );
 
-    // A session is considered finished 15 minutes after its scheduled duration ends
     const gracePeriodMinutes = 15;
     const minCutoffTime = new Date(
       Date.now() - (15 + gracePeriodMinutes) * 60 * 1000,
@@ -822,13 +1251,13 @@ export class BookingsService {
     const bookingIds = pastBookings.map((b) => b.id);
     try {
       await this.prisma.booking.updateMany({
-        where: { id: { in: bookingIds } },
+        where: { id: { in: bookingIds }, status: BookingStatus.SCHEDULED },
         data: { status: BookingStatus.COMPLETED },
       });
 
       await this.prisma.session
         .updateMany({
-          where: { id: { in: bookingIds } },
+          where: { id: { in: bookingIds }, status: BookingStatus.SCHEDULED },
           data: { status: BookingStatus.COMPLETED },
         })
         .catch(() => null);
@@ -877,7 +1306,14 @@ export class BookingsService {
       const introBookings = await this.prisma.booking.count({
         where: {
           mentorshipId,
-          status: { notIn: [BookingStatus.CANCELLED] },
+          OR: [
+            { status: { notIn: [BookingStatus.CANCELLED] } },
+            {
+              status: BookingStatus.CANCELLED,
+              cancelledBy: 'MENTEE',
+              cancellationReason: { startsWith: '[Late Cancellation < 24h]' },
+            },
+          ],
         },
       });
       return {
@@ -895,7 +1331,6 @@ export class BookingsService {
 
     const sessionsAllowed = mentorship.plan?.sessionsPerMonth ?? 1;
 
-    // Current month window
     const now = new Date();
     const monthStart = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0),

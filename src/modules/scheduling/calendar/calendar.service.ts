@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomBytes } from 'crypto';
 
 export interface CreateMeetingParams {
   summary: string;
@@ -79,8 +80,8 @@ export class CalendarService {
   }
 
   /**
-   * Creates a Google Calendar event with a Google Meet conference link,
-   * adding mentor and mentee as attendees, with public visibility.
+   * Creates a private Google Calendar event with a Google Meet conference link,
+   * adding mentor and mentee as attendees.
    */
   async createMeeting(params: CreateMeetingParams): Promise<MeetingResult> {
     try {
@@ -119,15 +120,15 @@ export class CalendarService {
         attendees,
         conferenceData: {
           createRequest: {
-            requestId: `mentoraura-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
+            requestId: `mentoraura-${Date.now()}-${randomBytes(8).toString('hex')}`,
             conferenceSolutionKey: {
               type: 'hangoutsMeet',
             },
           },
         },
-        visibility: 'public',
-        guestsCanInviteOthers: true,
-        guestsCanSeeOtherGuests: true,
+        visibility: 'private',
+        guestsCanInviteOthers: false,
+        guestsCanSeeOtherGuests: false,
       };
 
       const eventRes = await fetch(
@@ -184,10 +185,46 @@ export class CalendarService {
       );
     }
 
-    // Safe fallback if Google Meet link could not be obtained
-    const fallbackMeetingLink = `https://meet.jit.si/mentoraura-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+    // Cryptographically random fallback Jitsi room if Google Meet could not be obtained
+    const fallbackMeetingLink = `https://meet.jit.si/mentoraura-${randomBytes(16).toString('hex')}`;
     return {
       meetingLink: fallbackMeetingLink,
     };
+  }
+
+  /**
+   * Deletes an existing Google Calendar event when a booking is cancelled or rescheduled.
+   */
+  async deleteMeeting(eventId: string): Promise<void> {
+    if (!eventId) {
+      return;
+    }
+
+    try {
+      const accessToken = await this.getAccessToken();
+      const res = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        },
+      );
+
+      if (!res.ok && res.status !== 404 && res.status !== 410) {
+        const errText = await res.text();
+        this.logger.warn(
+          `Google Calendar delete event ${eventId} returned ${res.status}: ${errText}`,
+        );
+      } else {
+        this.logger.log(`Deleted Google Calendar event ${eventId}`);
+      }
+    } catch (err: unknown) {
+      const error = err as Error;
+      this.logger.warn(
+        `Failed to delete Google Calendar event ${eventId}: ${error.message}`,
+      );
+    }
   }
 }
