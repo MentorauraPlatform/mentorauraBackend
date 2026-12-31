@@ -360,6 +360,59 @@ export class AdminPayoutsService {
   }
 
   /**
+   * List payouts belonging to the authenticated mentor ordered newest first
+   */
+  async getMentorPayouts(
+    mentorUserId: string,
+    query?: { page?: number; limit?: number; status?: PayoutStatus },
+  ) {
+    const mentorProfile = await this.prisma.mentorProfile.findUnique({
+      where: { userId: mentorUserId },
+      select: { id: true },
+    });
+
+    if (!mentorProfile) {
+      throw new NotFoundException('Mentor profile not found');
+    }
+
+    const where: Prisma.PayoutWhereInput = {
+      mentorId: mentorProfile.id,
+    };
+
+    if (query?.status && Object.values(PayoutStatus).includes(query.status)) {
+      where.status = query.status;
+    }
+
+    const hasPagination =
+      query?.page !== undefined || query?.limit !== undefined;
+    const page = Math.max(1, Number(query?.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(query?.limit || 50)));
+    const skip = (page - 1) * limit;
+
+    const payouts = await this.prisma.payout.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      ...(hasPagination ? { skip, take: limit } : {}),
+    });
+
+    const formattedPayouts = payouts.map((p) => ({
+      id: p.id,
+      amount: Number(p.amount),
+      currency: p.currency,
+      provider: p.provider,
+      accountNumber: p.accountNumber,
+      accountName: p.accountName,
+      status: p.status,
+      transactionRef: p.transactionRef,
+      rejectionReason: p.rejectionReason,
+      processedAt: p.processedAt,
+      createdAt: p.createdAt,
+    }));
+
+    return { data: formattedPayouts };
+  }
+
+  /**
    * Request a new payout with balance verification inside a row-locked transaction
    */
   async requestPayout(mentorUserId: string, dto: RequestPayoutDto) {

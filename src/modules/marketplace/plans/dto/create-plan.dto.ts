@@ -33,11 +33,11 @@ export class CreatePlanDto {
   description?: string;
 
   @ApiProperty({
-    example: 1500000,
-    description: 'Price in minor currency units (e.g. 15000 XAF)',
+    example: 15000,
+    description: 'Price in major currency units (e.g. 15000 for 15,000 XAF)',
   })
   @IsInt()
-  @Min(0)
+  @Min(1)
   priceAmount: number;
 
   @ApiProperty({ enum: CurrencyEnum, default: CurrencyEnum.XAF })

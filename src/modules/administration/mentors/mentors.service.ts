@@ -4,6 +4,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { IsString, MaxLength, MinLength } from 'class-validator';
+import { UserRole } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { invalidateAuthUserCache } from '../../identity/auth/strategies/jwt.strategy';
@@ -138,7 +139,7 @@ export class AdminMentorsService {
   ) {
     const mentor = await this.prisma.mentorProfile.findUnique({
       where: { id },
-      include: { user: { select: { email: true } } },
+      include: { user: { select: { email: true, role: true } } },
     });
 
     if (!mentor) {
@@ -157,12 +158,20 @@ export class AdminMentorsService {
         data: {
           isVerified: true,
           onboardingStatus: 'COMPLETE',
+          rejectionReason: null,
         },
       });
 
+      const userUpdateData: { isMentor: boolean; role?: UserRole } = {
+        isMentor: true,
+      };
+      if (!mentor.user?.role || mentor.user.role === UserRole.MENTEE) {
+        userUpdateData.role = UserRole.MENTOR;
+      }
+
       await tx.user.update({
         where: { id: mentor.userId },
-        data: { isMentor: true, role: 'MENTOR' },
+        data: userUpdateData,
       });
 
       await tx.adminAuditLog.create({

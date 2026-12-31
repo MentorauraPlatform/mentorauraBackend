@@ -234,6 +234,49 @@ describe('ApplicationsService', () => {
     });
   });
 
+  describe('rejectApplication', () => {
+    it('should reject application and emit reason when provided', async () => {
+      prisma.mentorProfile.findUnique.mockResolvedValue({
+        id: 'mentor-prof-1',
+      });
+      prisma.mentorshipApplication.findUnique.mockResolvedValue({
+        id: 'app-1',
+        menteeId: 'mentee-1',
+        mentorId: 'mentor-prof-1',
+        status: MentorshipApplicationStatus.PENDING,
+      });
+
+      prisma.$transaction.mockImplementation(async (callback: any) => {
+        return callback({
+          mentorshipApplication: {
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            findUniqueOrThrow: jest.fn().mockResolvedValue({
+              id: 'app-1',
+              status: MentorshipApplicationStatus.REJECTED,
+            }),
+          },
+        });
+      });
+
+      const result = await service.rejectApplication(
+        'user-mentor-1',
+        'app-1',
+        'Schedule is full',
+      );
+
+      expect(result.data.status).toBe(MentorshipApplicationStatus.REJECTED);
+      expect(eventEmitter.emit).toHaveBeenCalledWith(
+        'mentorship.application.rejected',
+        expect.objectContaining({
+          applicationId: 'app-1',
+          menteeId: 'mentee-1',
+          mentorId: 'mentor-prof-1',
+          reason: 'Schedule is full',
+        }),
+      );
+    });
+  });
+
   describe('withdrawApplication', () => {
     it('should allow mentee to withdraw pending application', async () => {
       prisma.mentorshipApplication.findUnique.mockResolvedValue({

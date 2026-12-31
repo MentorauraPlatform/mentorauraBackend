@@ -1,7 +1,8 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { NotificationType } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
+import { MailService } from '../../../common/services/mail.service';
 import { InAppService } from './in-app.service';
 
 @Injectable()
@@ -11,6 +12,7 @@ export class DomainNotificationsListener {
   constructor(
     private readonly prisma: PrismaService,
     private readonly inAppService: InAppService,
+    @Optional() private readonly mailService?: MailService,
   ) {}
 
   @OnEvent('mentorship.payment.succeeded')
@@ -150,11 +152,74 @@ export class DomainNotificationsListener {
     }
   }
 
+  @OnEvent('mentorship.application.accepted')
+  async handleApplicationAccepted(payload: {
+    applicationId: string;
+    mentorshipId: string;
+    menteeId: string;
+    mentorId: string;
+    planId: string;
+  }) {
+    try {
+      const [mentor, mentee, plan] = await Promise.all([
+        this.prisma.mentorProfile.findUnique({
+          where: { id: payload.mentorId },
+          select: { fullName: true },
+        }),
+        this.prisma.user.findUnique({
+          where: { id: payload.menteeId },
+          select: {
+            email: true,
+            menteeProfile: { select: { fullName: true } },
+          },
+        }),
+        this.prisma.plan.findUnique({
+          where: { id: payload.planId },
+          select: { title: true },
+        }),
+      ]);
+
+      const mentorName = mentor?.fullName || 'Your mentor';
+      const planTitle = plan?.title || 'your mentorship plan';
+      const menteeName =
+        mentee?.menteeProfile?.fullName ||
+        mentee?.email?.split('@')[0] ||
+        'Mentee';
+
+      await this.inAppService.create({
+        userId: payload.menteeId,
+        type: NotificationType.SYSTEM,
+        title: 'Mentorship Application Accepted!',
+        message: `${mentorName} accepted your application for ${planTitle}. Book your free Intro Call now!`,
+        data: {
+          mentorshipId: payload.mentorshipId,
+          applicationId: payload.applicationId,
+          action: 'APPLICATION_ACCEPTED',
+        },
+      });
+
+      if (mentee?.email && this.mailService) {
+        await this.mailService.sendMentorshipApplicationAcceptedEmail(
+          mentee.email,
+          menteeName,
+          mentorName,
+          planTitle,
+          payload.mentorshipId,
+        );
+      }
+    } catch (err: any) {
+      this.logger.error(
+        `Failed to handle application accepted notification: ${err?.message}`,
+      );
+    }
+  }
+
   @OnEvent('mentorship.application.rejected')
   async handleApplicationRejected(payload: {
     applicationId: string;
     menteeId: string;
     mentorId: string;
+    reason?: string;
   }) {
     try {
       const mentor = await this.prisma.mentorProfile.findUnique({
@@ -162,20 +227,72 @@ export class DomainNotificationsListener {
         select: { fullName: true },
       });
       const mentorName = mentor?.fullName || 'The mentor';
+      const trimmedReason = payload.reason?.trim();
+      const reasonSuffix = trimmedReason ? ` Reason: ${trimmedReason}` : '';
 
       await this.inAppService.create({
         userId: payload.menteeId,
         type: NotificationType.SYSTEM,
         title: 'Mentorship Application Update',
-        message: `${mentorName} was unable to accept your mentorship application at this time.`,
+        message: `${mentorName} was unable to accept your mentorship application at this time.${reasonSuffix}`,
         data: {
           applicationId: payload.applicationId,
           mentorId: payload.mentorId,
+          ...(trimmedReason ? { reason: trimmedReason } : {}),
         },
       });
     } catch (err: any) {
       this.logger.error(
         `Failed to create application rejected notification: ${err?.message}`,
+      );
+    }
+  }
+
+  @OnEvent('mentorship.reviewed')
+  async handleMentorshipReviewed(payload: {
+    reviewId: string;
+    mentorshipId: string;
+    mentorId: string;
+    menteeId: string;
+    rating: number;
+  }) {
+    try {
+      const [mentor, mentee] = await Promise.all([
+        this.prisma.mentorProfile.findUnique({
+          where: { id: payload.mentorId },
+          select: { userId: true },
+        }),
+        this.prisma.user.findUnique({
+          where: { id: payload.menteeId },
+          select: {
+            email: true,
+            menteeProfile: { select: { fullName: true } },
+          },
+        }),
+      ]);
+
+      if (!mentor?.userId) return;
+
+      const menteeName =
+        mentee?.menteeProfile?.fullName ||
+        mentee?.email?.split('@')[0] ||
+        'A mentee';
+
+      await this.inAppService.create({
+        userId: mentor.userId,
+        type: NotificationType.SYSTEM,
+        title: 'New Mentee Review Received',
+        message: `${menteeName} left a ${payload.rating}-star review.`,
+        data: {
+          mentorshipId: payload.mentorshipId,
+          reviewId: payload.reviewId,
+          rating: payload.rating,
+          action: 'VIEW_REVIEWS',
+        },
+      });
+    } catch (err: any) {
+      this.logger.error(
+        `Failed to create mentorship reviewed notification: ${err?.message}`,
       );
     }
   }

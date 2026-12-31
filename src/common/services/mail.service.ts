@@ -421,4 +421,71 @@ export class MailService {
       'mentor rejection email',
     );
   }
+
+  /**
+   * Send notification email to mentee when a mentor accepts their mentorship application
+   */
+  async sendMentorshipApplicationAcceptedEmail(
+    to: string,
+    menteeName: string,
+    mentorName: string,
+    planTitle: string,
+    mentorshipId: string,
+  ): Promise<boolean> {
+    if (!this.isConfigured && !this.emailQueueService?.isConfigured()) {
+      this.logger.warn(
+        `Skipping mentorship application accepted email to ${to}: SMTP not configured`,
+      );
+      return false;
+    }
+
+    const frontendUrl = this.getFrontendUrl();
+    const mentorshipUrl = `${frontendUrl}/mentee/dashboard?mentorshipId=${encodeURIComponent(mentorshipId)}`;
+    const safeMenteeName = this.escapeHtml(menteeName);
+    const safeMentorName = this.escapeHtml(mentorName);
+    const safePlanTitle = this.escapeHtml(planTitle);
+    const safeFrontendUrl = this.escapeHtml(frontendUrl);
+    const safeMentorshipUrl = this.escapeHtml(mentorshipUrl);
+
+    const htmlContent = `
+      <!DOCTYPE html>
+      <html>
+        <head>
+          <meta charset="utf-8">
+          <style>
+            body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; background-color: #FFFCF9; margin: 0; padding: 40px 20px; }
+            .container { max-width: 560px; margin: 0 auto; background: #ffffff; border: 1px solid #E5E7EB; border-radius: 24px; padding: 40px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); }
+            .logo { font-size: 24px; font-weight: 900; color: #172033; text-decoration: none; margin-bottom: 24px; display: inline-block; }
+            .logo span { color: #F97316; }
+            h1 { color: #059669; font-size: 24px; font-weight: 800; margin-bottom: 16px; }
+            p { color: #64748B; font-size: 15px; line-height: 1.6; margin-bottom: 24px; }
+            .btn { display: inline-block; background-color: #F97316; color: #ffffff !important; font-weight: 700; font-size: 16px; padding: 14px 32px; border-radius: 14px; text-decoration: none; }
+            .footer { margin-top: 32px; padding-top: 24px; border-top: 1px solid #F1F5F9; font-size: 12px; color: #94A3B8; text-align: center; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <a href="${safeFrontendUrl}" class="logo">Mentor<span>Aura</span></a>
+            <h1>Mentorship Application Accepted!</h1>
+            <p>Hi ${safeMenteeName},</p>
+            <p>Great news! <strong>${safeMentorName}</strong> has accepted your mentorship application for <strong>${safePlanTitle}</strong>.</p>
+            <p>Your next step is to book your free Intro Call so you can align on goals before activating your mentorship plan.</p>
+            <div style="text-align: center; margin: 32px 0;">
+              <a href="${safeMentorshipUrl}" class="btn" target="_blank">Book Your Free Intro Call</a>
+            </div>
+            <div class="footer">
+              © ${new Date().getFullYear()} MentorAura Inc. All rights reserved.
+            </div>
+          </div>
+        </body>
+      </html>
+    `;
+
+    return this.dispatchEmail(
+      to,
+      `${mentorName.replace(/[\r\n]/g, ' ')} accepted your mentorship application - MentorAura`,
+      htmlContent,
+      'mentorship application accepted email',
+    );
+  }
 }

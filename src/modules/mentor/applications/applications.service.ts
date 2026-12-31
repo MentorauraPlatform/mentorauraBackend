@@ -17,6 +17,75 @@ import { Prisma, SkillLevel } from '@prisma/client';
 export class ApplicationsService {
   constructor(private readonly prisma: PrismaService) {}
 
+  private readonly profileInclude = {
+    user: {
+      select: {
+        id: true,
+        email: true,
+        isMentor: true,
+        isActive: true,
+        userSkills: {
+          include: {
+            skill: true,
+          },
+        },
+      },
+    },
+  } as const;
+
+  private async getMenteePrefill(userId: string) {
+    const menteeProfile = await this.prisma.menteeProfile.findUnique({
+      where: { userId },
+      select: {
+        fullName: true,
+        headline: true,
+        yearsOfExperience: true,
+        avatarUrl: true,
+      },
+    });
+
+    if (!menteeProfile) {
+      return null;
+    }
+
+    return {
+      fullName: menteeProfile.fullName ?? null,
+      headline: menteeProfile.headline ?? null,
+      yearsOfExperience: menteeProfile.yearsOfExperience ?? null,
+      avatarUrl: menteeProfile.avatarUrl ?? null,
+    };
+  }
+
+  private async ensureDraftMentorProfile(
+    userId: string,
+    overrides?: { fullName?: string; title?: string },
+  ) {
+    const existing = await this.prisma.mentorProfile.findUnique({
+      where: { userId },
+    });
+    if (existing) {
+      return existing;
+    }
+
+    const menteeProfile = await this.prisma.menteeProfile.findUnique({
+      where: { userId },
+      select: { fullName: true, headline: true, yearsOfExperience: true },
+    });
+
+    return this.prisma.mentorProfile.create({
+      data: {
+        userId,
+        fullName:
+          overrides?.fullName?.trim() || menteeProfile?.fullName || 'Mentor',
+        title: overrides?.title?.trim() || menteeProfile?.headline || 'Mentor',
+        headline: menteeProfile?.headline ?? undefined,
+        yearsOfExperience: menteeProfile?.yearsOfExperience ?? undefined,
+        onboardingStatus: 'INCOMPLETE',
+        isVerified: false,
+      },
+    });
+  }
+
   async createProfile(userId: string, dto: CreateMentorApplicationDto) {
     const existing = await this.prisma.mentorProfile.findUnique({
       where: { userId },
@@ -42,21 +111,7 @@ export class ApplicationsService {
         idDocumentUrl: dto.idDocumentUrl,
         areasOfExpertise: dto.areasOfExpertise ?? [],
       },
-      include: {
-        user: {
-          select: {
-            id: true,
-            email: true,
-            isMentor: true,
-            isActive: true,
-            userSkills: {
-              include: {
-                skill: true,
-              },
-            },
-          },
-        },
-      },
+      include: this.profileInclude,
     });
 
     return { data: profile };
@@ -65,25 +120,15 @@ export class ApplicationsService {
   async getMyProfile(userId: string) {
     const profile = await this.prisma.mentorProfile.findUnique({
       where: { userId },
-      include: {
-        user: {
-          select: {
-            id: true,
-            email: true,
-            isMentor: true,
-            isActive: true,
-            userSkills: {
-              include: {
-                skill: true,
-              },
-            },
-          },
-        },
-      },
+      include: this.profileInclude,
     });
 
     if (!profile) {
-      throw new NotFoundException('Mentor profile not found');
+      const prefill = await this.getMenteePrefill(userId);
+      return {
+        data: null,
+        prefill,
+      };
     }
 
     return { data: profile };
@@ -95,7 +140,36 @@ export class ApplicationsService {
     });
 
     if (!existing) {
-      throw new NotFoundException('Mentor profile not found');
+      const menteeProfile = await this.prisma.menteeProfile.findUnique({
+        where: { userId },
+        select: { fullName: true, headline: true, yearsOfExperience: true },
+      });
+
+      const created = await this.prisma.mentorProfile.create({
+        data: {
+          userId,
+          fullName: dto.fullName?.trim() || menteeProfile?.fullName || 'Mentor',
+          title: dto.title?.trim() || menteeProfile?.headline || 'Mentor',
+          headline: dto.headline ?? menteeProfile?.headline ?? undefined,
+          company: dto.company,
+          bio: dto.bio,
+          experience: dto.experience,
+          yearsOfExperience:
+            dto.yearsOfExperience ??
+            menteeProfile?.yearsOfExperience ??
+            undefined,
+          linkedinUrl: dto.linkedinUrl,
+          githubUrl: dto.githubUrl,
+          cvUrl: dto.cvUrl,
+          idDocumentUrl: dto.idDocumentUrl,
+          areasOfExpertise: dto.areasOfExpertise ?? [],
+          onboardingStatus: 'INCOMPLETE',
+          isVerified: false,
+        },
+        include: this.profileInclude,
+      });
+
+      return { data: created };
     }
 
     if (existing.isVerified) {
@@ -127,34 +201,14 @@ export class ApplicationsService {
         idDocumentUrl: dto.idDocumentUrl,
         areasOfExpertise: dto.areasOfExpertise,
       },
-      include: {
-        user: {
-          select: {
-            id: true,
-            email: true,
-            isMentor: true,
-            isActive: true,
-            userSkills: {
-              include: {
-                skill: true,
-              },
-            },
-          },
-        },
-      },
+      include: this.profileInclude,
     });
 
     return { data: profile };
   }
 
   async addSkill(userId: string, dto: AddSkillDto) {
-    const profile = await this.prisma.mentorProfile.findUnique({
-      where: { userId },
-    });
-
-    if (!profile) {
-      throw new NotFoundException('Mentor profile not found');
-    }
+    await this.ensureDraftMentorProfile(userId);
 
     const skill = await this.prisma.skill.findUnique({
       where: { id: dto.skillId },
@@ -255,13 +309,7 @@ export class ApplicationsService {
   }
 
   async updateAvailability(userId: string, dto: UpdateAvailabilityDto) {
-    const profile = await this.prisma.mentorProfile.findUnique({
-      where: { userId },
-    });
-
-    if (!profile) {
-      throw new NotFoundException('Mentor profile not found');
-    }
+    await this.ensureDraftMentorProfile(userId);
 
     const availabilityValue:
       Prisma.InputJsonValue | typeof Prisma.JsonNull | undefined =
@@ -327,6 +375,7 @@ export class ApplicationsService {
       where: { userId },
       data: {
         onboardingStatus: 'PENDING',
+        rejectionReason: null,
       },
     });
 

@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { PayoutStatus } from '@prisma/client';
 import { JwtAuthGuard } from '../../identity/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles, Role } from '../../../common/decorators/roles.decorator';
@@ -29,6 +30,24 @@ export class BalanceController {
       currency,
     );
     return { data };
+  }
+
+  @Get(['mine', 'my', 'history'])
+  @Roles(Role.MENTOR)
+  @ApiOperation({
+    summary: 'Get current mentor payout withdrawal history',
+  })
+  async getMyPayouts(
+    @CurrentUser() user: CurrentUserPayload,
+    @Query('page') page?: number,
+    @Query('limit') limit?: number,
+    @Query('status') status?: PayoutStatus,
+  ) {
+    return this.payoutsService.getMentorPayouts(user.userId, {
+      page,
+      limit,
+      status,
+    });
   }
 
   @Post('request')

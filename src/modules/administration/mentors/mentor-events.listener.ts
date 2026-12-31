@@ -1,7 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
+import { NotificationType } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { MailService } from '../../../common/services/mail.service';
+import { InAppService } from '../../notifications/in-app/in-app.service';
 
 @Injectable()
 export class MentorEventsListener {
@@ -10,6 +12,7 @@ export class MentorEventsListener {
   constructor(
     private readonly prisma: PrismaService,
     private readonly mailService: MailService,
+    @Optional() private readonly inAppService?: InAppService,
   ) {}
 
   @OnEvent('mentor.application.approved')
@@ -21,6 +24,22 @@ export class MentorEventsListener {
     this.logger.log(
       `Handling mentor.application.approved for profile ${event.mentorProfileId}`,
     );
+
+    if (this.inAppService) {
+      try {
+        await this.inAppService.create({
+          userId: event.userId,
+          type: NotificationType.SYSTEM,
+          title: 'Mentor Application Approved!',
+          message:
+            'Congratulations! You are now a verified mentor on Mentoraura. Set up your plans and availability to start mentoring.',
+          data: { action: 'MENTOR_APPROVED' },
+        });
+      } catch (err) {
+        this.logger.error('Failed to create approval in-app notification', err);
+      }
+    }
+
     try {
       const user = await this.prisma.user.findUnique({
         where: { id: event.userId },

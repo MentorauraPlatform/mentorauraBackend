@@ -37,6 +37,10 @@ export class SessionsService {
         durationMinutes: true,
         status: true,
         meetingLink: true,
+        sessionNotes: true,
+        cancellationReason: true,
+        cancelledBy: true,
+        cancelledAt: true,
         createdAt: true,
       },
     });

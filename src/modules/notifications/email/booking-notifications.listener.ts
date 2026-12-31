@@ -65,6 +65,7 @@ export class BookingNotificationsListener {
         message: `Your session with ${mentorName} is confirmed for ${new Date(payload.scheduledAt).toUTCString()}.`,
         data: {
           bookingId: payload.bookingId,
+          mentorshipId: booking.mentorshipId,
           meetingLink: payload.meetingLink,
         },
       }),
@@ -75,6 +76,7 @@ export class BookingNotificationsListener {
         message: `${menteeName} booked a session with you for ${new Date(payload.scheduledAt).toUTCString()}.`,
         data: {
           bookingId: payload.bookingId,
+          mentorshipId: booking.mentorshipId,
           meetingLink: payload.meetingLink,
         },
       }),
@@ -151,14 +153,20 @@ export class BookingNotificationsListener {
         type: NotificationType.BOOKING_CANCELLED,
         title: 'Session Cancelled',
         message: `Your session with ${mentorName} scheduled for ${new Date(booking.scheduledAt).toUTCString()} was cancelled. Reason: ${payload.reason}`,
-        data: { bookingId: payload.bookingId },
+        data: {
+          bookingId: payload.bookingId,
+          mentorshipId: booking.mentorshipId,
+        },
       }),
       this.inAppService.create({
         userId: booking.mentor.userId,
         type: NotificationType.BOOKING_CANCELLED,
         title: 'Session Cancelled',
         message: `Session with ${menteeName} scheduled for ${new Date(booking.scheduledAt).toUTCString()} was cancelled. Reason: ${payload.reason}`,
-        data: { bookingId: payload.bookingId },
+        data: {
+          bookingId: payload.bookingId,
+          mentorshipId: booking.mentorshipId,
+        },
       }),
     ]);
 
@@ -184,6 +192,72 @@ export class BookingNotificationsListener {
     }
   }
 
+  @OnEvent('mentorship.booking.rescheduled')
+  async handleBookingRescheduled(payload: {
+    bookingId: string;
+    mentorshipId: string;
+    mentorId: string;
+    menteeId: string;
+    rescheduledBy: string;
+    previousScheduledAt: Date;
+    scheduledAt: Date;
+    meetingLink?: string | null;
+  }) {
+    this.logger.log(
+      `Handling booking.rescheduled for booking ${payload.bookingId}`,
+    );
+
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: payload.bookingId },
+      include: {
+        mentee: {
+          select: {
+            id: true,
+            email: true,
+            menteeProfile: { select: { fullName: true } },
+          },
+        },
+        mentor: {
+          select: {
+            id: true,
+            userId: true,
+            fullName: true,
+            user: { select: { email: true } },
+          },
+        },
+      },
+    });
+
+    if (!booking) return;
+
+    const menteeName =
+      booking.mentee.menteeProfile?.fullName ||
+      booking.mentee.email.split('@')[0];
+    const mentorName = booking.mentor.fullName;
+
+    if (booking.mentee.email) {
+      void this.emailService.sendBookingRescheduled(
+        booking.mentee.email,
+        menteeName,
+        mentorName,
+        new Date(payload.previousScheduledAt),
+        new Date(payload.scheduledAt),
+        payload.meetingLink ?? booking.meetingLink,
+      );
+    }
+
+    if (booking.mentor.user?.email) {
+      void this.emailService.sendBookingRescheduled(
+        booking.mentor.user.email,
+        mentorName,
+        menteeName,
+        new Date(payload.previousScheduledAt),
+        new Date(payload.scheduledAt),
+        payload.meetingLink ?? booking.meetingLink,
+      );
+    }
+  }
+
   @OnEvent('mentorship.booking.completed')
   async handleBookingCompleted(payload: {
     bookingId: string;
@@ -200,23 +274,45 @@ export class BookingNotificationsListener {
       where: { id: payload.bookingId },
       include: {
         mentor: { select: { fullName: true } },
+        mentorship: { select: { status: true } },
       },
     });
 
     if (!booking) return;
 
-    // Prompt mentee to leave a review
-    await this.inAppService.create({
-      userId: payload.menteeId,
-      type: NotificationType.BOOKING_COMPLETED,
-      title: 'Session Completed 🎉',
-      message: `Your mentorship session with ${booking.mentor.fullName} is complete. Share your feedback by submitting a review!`,
-      data: {
-        bookingId: payload.bookingId,
-        mentorshipId: payload.mentorshipId,
-        mentorId: payload.mentorId,
-      },
-    });
+    const isPaidMentorship =
+      booking.mentorship?.status === 'ACTIVE' ||
+      booking.mentorship?.status === 'COMPLETED';
+
+    if (isPaidMentorship) {
+      // Prompt mentee to leave a review only for ACTIVE/COMPLETED mentorships
+      await this.inAppService.create({
+        userId: payload.menteeId,
+        type: NotificationType.BOOKING_COMPLETED,
+        title: 'Session Completed 🎉',
+        message: `Your mentorship session with ${booking.mentor.fullName} is complete. Share your feedback by submitting a review!`,
+        data: {
+          bookingId: payload.bookingId,
+          mentorshipId: payload.mentorshipId,
+          mentorId: payload.mentorId,
+        },
+      });
+    } else {
+      // Intro call completed — prompt mentee to activate mentorship plan
+      await this.inAppService.create({
+        userId: payload.menteeId,
+        type: NotificationType.BOOKING_COMPLETED,
+        title: 'Intro Call Completed',
+        message:
+          'Your free Intro Call is complete! Activate your mentorship plan to continue.',
+        data: {
+          bookingId: payload.bookingId,
+          mentorshipId: payload.mentorshipId,
+          mentorId: payload.mentorId,
+          action: 'ACTIVATE_PLAN',
+        },
+      });
+    }
   }
 
   @OnEvent('mentorship.booking.no_show')

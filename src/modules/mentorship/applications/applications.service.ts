@@ -165,7 +165,20 @@ export class ApplicationsService {
     const applications = await this.prisma.mentorshipApplication.findMany({
       where: { mentorId: mentorProfileId },
       include: {
-        mentee: { select: { id: true, email: true } },
+        mentee: {
+          select: {
+            id: true,
+            email: true,
+            menteeProfile: {
+              select: {
+                fullName: true,
+                avatarUrl: true,
+                headline: true,
+                goals: true,
+              },
+            },
+          },
+        },
         plan: {
           select: { id: true, title: true, priceAmount: true, currency: true },
         },
@@ -250,7 +263,11 @@ export class ApplicationsService {
     return { data: accepted };
   }
 
-  async rejectApplication(userId: string, applicationId: string) {
+  async rejectApplication(
+    userId: string,
+    applicationId: string,
+    reason?: string,
+  ) {
     const mentorProfileId = await this.getMentorProfileId(userId);
 
     const application = await this.prisma.mentorshipApplication.findUnique({
@@ -292,10 +309,13 @@ export class ApplicationsService {
       });
     });
 
+    const trimmedReason = reason?.trim();
+
     this.eventEmitter.emit('mentorship.application.rejected', {
       applicationId: updated.id,
       menteeId: application.menteeId,
       mentorId: application.mentorId,
+      ...(trimmedReason ? { reason: trimmedReason } : {}),
     });
 
     return { data: updated };

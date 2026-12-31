@@ -23,6 +23,7 @@ import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
 import { Role } from '../../../common/decorators/roles.decorator';
 import { CreateMentorshipApplicationDto } from './dto/create-application.dto';
+import { RejectApplicationDto } from './dto/reject-application.dto';
 
 @ApiTags('Mentorship Applications')
 @Controller({ version: '1' })
@@ -84,8 +85,13 @@ export class ApplicationsController {
   rejectApplication(
     @CurrentUser() user: CurrentUserPayload,
     @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto?: RejectApplicationDto,
   ) {
-    return this.applicationsService.rejectApplication(user.userId, id);
+    return this.applicationsService.rejectApplication(
+      user.userId,
+      id,
+      dto?.reason,
+    );
   }
 
   @Delete('mentorships/applications/:id')

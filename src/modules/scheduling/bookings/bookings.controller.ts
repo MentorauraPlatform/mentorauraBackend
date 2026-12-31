@@ -6,7 +6,9 @@ import {
   Param,
   ParseUUIDPipe,
   Body,
+  Query,
   UseGuards,
+  ForbiddenException,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -55,7 +57,23 @@ export class BookingsController {
   @ApiOperation({ summary: 'Get current user bookings' })
   @ApiBearerAuth('access-token')
   @ApiResponse({ status: 200, description: 'Bookings retrieved' })
-  getMyBookings(@CurrentUser() user: CurrentUserPayload) {
+  getMyBookings(
+    @CurrentUser() user: CurrentUserPayload,
+    @Query('as') as?: 'mentee' | 'mentor',
+  ) {
+    const normalizedAs = as?.trim().toLowerCase();
+    if (normalizedAs === 'mentee') {
+      return this.bookingsService.findMenteeBookings(user.userId);
+    }
+    if (normalizedAs === 'mentor') {
+      if (!user.isMentor && user.role !== 'mentor') {
+        throw new ForbiddenException(
+          'Mentor role required to view mentor bookings',
+        );
+      }
+      return this.bookingsService.findMentorBookings(user.userId);
+    }
+
     const role = user.role === 'mentor' ? 'mentor' : 'mentee';
     if (role === 'mentor') {
       return this.bookingsService.findMentorBookings(user.userId);

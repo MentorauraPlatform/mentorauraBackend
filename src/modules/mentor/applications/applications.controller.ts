@@ -33,7 +33,7 @@ import { SubmitOnboardingDto } from './dto/submit-onboarding.dto';
 @ApiTags('Mentor Applications')
 @Controller({ path: 'mentor/applications', version: '1' })
 @UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(Role.MENTOR)
+@Roles(Role.MENTOR, Role.MENTEE)
 export class ApplicationsController {
   constructor(private readonly applicationsService: ApplicationsService) {}
 

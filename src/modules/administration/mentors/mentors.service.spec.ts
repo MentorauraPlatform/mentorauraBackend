@@ -107,6 +107,34 @@ describe('AdminMentorsService', () => {
         service.approveMentorApplication('admin-1', 'non-existent'),
       ).rejects.toThrow(NotFoundException);
     });
+
+    it('should promote a MENTEE applicant to isMentor=true and role=MENTOR', async () => {
+      prisma.mentorProfile.findUnique.mockResolvedValueOnce({
+        ...mockMentorProfile,
+        user: { email: 'mentee@example.com', role: 'MENTEE' },
+      });
+
+      await service.approveMentorApplication('admin-1', 'mentor-123');
+
+      expect(prisma.user.update).toHaveBeenCalledWith({
+        where: { id: 'user-456' },
+        data: { isMentor: true, role: 'MENTOR' },
+      });
+    });
+
+    it('should not downgrade an ADMIN user role when approving their mentor profile', async () => {
+      prisma.mentorProfile.findUnique.mockResolvedValueOnce({
+        ...mockMentorProfile,
+        user: { email: 'admin@example.com', role: 'ADMIN' },
+      });
+
+      await service.approveMentorApplication('super-admin-1', 'mentor-123');
+
+      expect(prisma.user.update).toHaveBeenCalledWith({
+        where: { id: 'user-456' },
+        data: { isMentor: true },
+      });
+    });
   });
 
   describe('rejectMentorApplication', () => {

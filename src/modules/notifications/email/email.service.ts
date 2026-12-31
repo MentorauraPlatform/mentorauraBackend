@@ -256,4 +256,46 @@ export class EmailService {
       'booking cancellation email',
     );
   }
+
+  async sendBookingRescheduled(
+    to: string,
+    recipientName: string,
+    partnerName: string,
+    previousScheduledAt: Date,
+    newScheduledAt: Date,
+    meetingLink?: string | null,
+  ): Promise<boolean> {
+    if (!this.transporter && !this.emailQueueService?.isConfigured()) {
+      this.logger.debug(
+        `Skipping booking rescheduled email to ${to} (SMTP not configured)`,
+      );
+      return false;
+    }
+
+    const safeRecipient = escapeHtml(recipientName);
+    const safePartner = escapeHtml(partnerName);
+    const safeOldDate = escapeHtml(previousScheduledAt.toUTCString());
+    const safeNewDate = escapeHtml(newScheduledAt.toUTCString());
+    const safeLink = meetingLink ? escapeHtml(meetingLink) : null;
+
+    const content = `
+      <h1 style="color: #F97316;">Session Rescheduled</h1>
+      <p>Hi ${safeRecipient},</p>
+      <p>Your mentorship session with <strong>${safePartner}</strong> has been rescheduled.</p>
+      <div class="box">
+        <p style="margin: 0 0 8px 0;"><strong>Previous Time (UTC):</strong> ${safeOldDate}</p>
+        <p style="margin: 0 0 ${safeLink ? '8px' : '0'} 0;"><strong>New Time (UTC):</strong> ${safeNewDate}</p>
+        ${safeLink ? `<p style="margin: 0;"><strong>Video Meeting Room:</strong> <a href="${safeLink}" style="color: #EA580C; font-weight: bold;">Join Video Call</a></p>` : ''}
+      </div>
+      ${safeLink ? `<div style="text-align: center; margin: 28px 0;"><a href="${safeLink}" class="btn">Join Meeting Room</a></div>` : ''}
+      <p style="font-size: 13px;">Please update your calendar with the new session time.</p>
+    `;
+
+    return this.dispatchEmail(
+      to,
+      `Session with ${partnerName.replace(/[\r\n]/g, ' ')} Rescheduled - MentorAura`,
+      this.getBaseEmail(content),
+      'booking rescheduled email',
+    );
+  }
 }

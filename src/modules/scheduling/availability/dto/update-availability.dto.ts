@@ -8,7 +8,7 @@ import {
   IsIn,
   MaxLength,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 
 const TIME_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const VALID_DAYS = [
@@ -26,13 +26,6 @@ const VALID_DAYS = [
   'sat',
   'sunday',
   'sun',
-  'Monday',
-  'Tuesday',
-  'Wednesday',
-  'Thursday',
-  'Friday',
-  'Saturday',
-  'Sunday',
 ];
 
 export class DayTimeWindowDto {
@@ -46,6 +39,9 @@ export class DayTimeWindowDto {
 }
 
 export class AvailabilitySlotEntryDto {
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim().toLowerCase() : value,
+  )
   @IsString()
   @IsIn(VALID_DAYS, { message: 'day must be a valid weekday name' })
   day!: string;
