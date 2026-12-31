@@ -63,13 +63,30 @@ export class SearchService {
       };
     }
 
+    let orderBy:
+      | Prisma.MentorProfileOrderByWithRelationInput
+      | Prisma.MentorProfileOrderByWithRelationInput[] = { createdAt: 'desc' };
+
+    if (dto.sort === 'rating') {
+      orderBy = [
+        { ratingAvg: 'desc' },
+        { reviewCount: 'desc' },
+        { createdAt: 'desc' },
+      ];
+    } else if (dto.sort === 'experience') {
+      orderBy = [
+        { yearsOfExperience: { sort: 'desc', nulls: 'last' } },
+        { createdAt: 'desc' },
+      ];
+    }
+
     const [total, mentors] = await Promise.all([
       this.prisma.mentorProfile.count({ where: whereClause }),
       this.prisma.mentorProfile.findMany({
         where: whereClause,
         skip,
         take: limit,
-        orderBy: { createdAt: 'desc' },
+        orderBy,
         include: {
           user: {
             select: {

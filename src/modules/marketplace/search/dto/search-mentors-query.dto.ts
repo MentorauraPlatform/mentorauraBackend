@@ -1,4 +1,4 @@
-import { IsOptional, IsString, IsInt, Min, Max } from 'class-validator';
+import { IsOptional, IsString, IsInt, Min, Max, IsIn } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 
@@ -19,6 +19,15 @@ export class SearchMentorsQueryDto {
   @IsOptional()
   @IsString()
   skill?: string;
+
+  @ApiPropertyOptional({
+    description: 'Sort order (rating, newest, experience)',
+    enum: ['rating', 'newest', 'experience'],
+  })
+  @IsOptional()
+  @IsString()
+  @IsIn(['rating', 'newest', 'experience'])
+  sort?: 'rating' | 'newest' | 'experience';
 
   @ApiPropertyOptional({ default: 1, minimum: 1 })
   @IsOptional()
