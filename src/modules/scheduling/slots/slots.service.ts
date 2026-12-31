@@ -1,4 +1,8 @@
-import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { BookingStatus } from '@prisma/client';
 
@@ -13,7 +17,10 @@ type AvailabilityEntry = {
   endTime: string;
 };
 
-type AvailabilityFormatA = Record<string, Array<{ start: string; end: string }>>;
+type AvailabilityFormatA = Record<
+  string,
+  Array<{ start: string; end: string }>
+>;
 type AvailabilityFormatB = {
   timezone?: string;
   slots?: AvailabilityEntry[];
@@ -44,39 +51,110 @@ function assertValidTimezone(timezone: string): void {
   }
 }
 
-function getTimezoneOffsetMinutes(timezone: string, date: Date): number {
-  assertValidTimezone(timezone);
-  const utcDate = new Date(date.toLocaleString('en-US', { timeZone: 'UTC' }));
-  const tzDate = new Date(date.toLocaleString('en-US', { timeZone: timezone }));
-  return (tzDate.getTime() - utcDate.getTime()) / (60 * 1000);
+function getZonedDateParts(date: Date, timezone: string) {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+    weekday: 'long',
+  });
+  const parts = formatter.formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  return {
+    year: Number(get('year')),
+    month: Number(get('month')),
+    day: Number(get('day')),
+    hour: Number(get('hour')) % 24,
+    minute: Number(get('minute')),
+    second: Number(get('second')),
+    weekday: get('weekday').toLowerCase(),
+  };
 }
 
-function toUtcMinutes(localHour: number, localMinute: number, offsetMinutes: number): number {
-  return localHour * 60 + localMinute - offsetMinutes;
+/**
+ * Converts a local wall-clock (year, month, day, hour, minute) in an IANA timezone
+ * into its exact UTC Date, accurately handling DST transitions.
+ */
+function zonedDateTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timezone: string,
+): Date {
+  const targetUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  let guessMs = targetUtcMs;
+
+  for (let i = 0; i < 3; i++) {
+    const p = getZonedDateParts(new Date(guessMs), timezone);
+    const renderedAsUtcMs = Date.UTC(
+      p.year,
+      p.month - 1,
+      p.day,
+      p.hour,
+      p.minute,
+      p.second,
+      0,
+    );
+    const diffMs = targetUtcMs - renderedAsUtcMs;
+    if (diffMs === 0) break;
+    guessMs += diffMs;
+  }
+
+  return new Date(guessMs);
 }
 
 @Injectable()
 export class SlotsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async generateSlots(mentorId: string, from: string, to: string, timezone: string) {
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(mentorId);
+  async generateSlots(
+    mentorId: string,
+    from: string,
+    to: string,
+    timezone: string,
+  ) {
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        mentorId,
+      );
     const mentor = await this.prisma.mentorProfile.findFirst({
       where: {
-        OR: isUuid ? [{ id: mentorId }, { userId: mentorId }] : [{ slug: mentorId }],
+        OR: isUuid
+          ? [{ id: mentorId }, { userId: mentorId }]
+          : [{ slug: mentorId }],
       },
-      select: { id: true, userId: true, availability: true, onboardingStatus: true, isVerified: true },
+      select: {
+        id: true,
+        userId: true,
+        availability: true,
+        onboardingStatus: true,
+        isVerified: true,
+        user: { select: { isActive: true } },
+      },
     });
 
     if (!mentor) {
       throw new NotFoundException('Mentor not found');
     }
 
-    if (!mentor.isVerified || mentor.onboardingStatus !== 'COMPLETE') {
+    if (
+      !mentor.isVerified ||
+      mentor.onboardingStatus !== 'COMPLETE' ||
+      !mentor.user?.isActive
+    ) {
       throw new BadRequestException('Mentor is not available for booking');
     }
 
-    const rawAvailability = (mentor.availability as AvailabilityFormatB | AvailabilityFormatA | null) ?? null;
+    const rawAvailability =
+      (mentor.availability as
+        AvailabilityFormatB | AvailabilityFormatA | null) ?? null;
     if (!rawAvailability || typeof rawAvailability !== 'object') {
       return { data: [] };
     }
@@ -87,12 +165,20 @@ export class SlotsService {
     }
 
     assertValidTimezone(timezone);
-    const mentorTimezone = (rawAvailability as AvailabilityFormatB).timezone || timezone;
+    const rawTz = (rawAvailability as AvailabilityFormatB).timezone;
+    const mentorTimezone =
+      typeof rawTz === 'string' && rawTz.trim().length > 0
+        ? rawTz.trim()
+        : 'UTC';
     assertValidTimezone(mentorTimezone);
 
     const fromDate = new Date(from);
     const toDate = new Date(to);
-    if (isNaN(fromDate.getTime()) || isNaN(toDate.getTime()) || toDate < fromDate) {
+    if (
+      isNaN(fromDate.getTime()) ||
+      isNaN(toDate.getTime()) ||
+      toDate < fromDate
+    ) {
       throw new BadRequestException('Invalid date range');
     }
     // Include full final day
@@ -105,63 +191,109 @@ export class SlotsService {
 
     const durationMs = 60 * 60 * 1000;
     const slots: Slot[] = [];
-    const current = new Date(fromDate);
-    current.setUTCHours(0, 0, 0, 0);
-
+    const seenUtc = new Set<string>();
     const earliestBookable = new Date(Date.now() + 2 * 60 * 60 * 1000); // 2 hours minimum advance notice
 
-    while (current <= toDate) {
-      const dayName = current.toLocaleDateString('en-US', { weekday: 'long', timeZone: mentorTimezone }).toLowerCase();
+    // Iterate calendar dates in mentorTimezone from start local date through end local date
+    const startParts = getZonedDateParts(fromDate, mentorTimezone);
+    const endParts = getZonedDateParts(toDate, mentorTimezone);
+    const cursor = new Date(
+      Date.UTC(startParts.year, startParts.month - 1, startParts.day),
+    );
+    const endCursor = new Date(
+      Date.UTC(endParts.year, endParts.month - 1, endParts.day),
+    );
+
+    while (cursor <= endCursor) {
+      const year = cursor.getUTCFullYear();
+      const month = cursor.getUTCMonth() + 1;
+      const day = cursor.getUTCDate();
+
+      // Use noon in mentorTimezone to determine exact weekday without midnight DST ambiguity
+      const noonInMentorTz = zonedDateTimeToUtc(
+        year,
+        month,
+        day,
+        12,
+        0,
+        mentorTimezone,
+      );
+      const dayName = getZonedDateParts(noonInMentorTz, mentorTimezone).weekday;
       const normalizedDay = DAY_ALIASES[dayName] ?? dayName;
-      const matchingDaySlots = normalized.filter((s) => s.day === normalizedDay);
+      const matchingDaySlots = normalized.filter(
+        (s) => s.day === normalizedDay,
+      );
 
-      for (const daySlots of matchingDaySlots) {
-        const [startHour, startMinute] = daySlots.startTime.split(':').map(Number);
-        const [endHour, endMinute] = daySlots.endTime.split(':').map(Number);
+      for (const daySlot of matchingDaySlots) {
+        const [startHour, startMinute] = daySlot.startTime
+          .split(':')
+          .map(Number);
+        const [endHour, endMinute] = daySlot.endTime.split(':').map(Number);
+        if (
+          Number.isNaN(startHour) ||
+          Number.isNaN(startMinute) ||
+          Number.isNaN(endHour) ||
+          Number.isNaN(endMinute)
+        ) {
+          continue;
+        }
 
-        const dayStart = new Date(current);
-        dayStart.setUTCHours(0, 0, 0, 0);
-
-        const offsetMinutes = getTimezoneOffsetMinutes(mentorTimezone, dayStart);
-        const slotStartMinutes = toUtcMinutes(startHour, startMinute, offsetMinutes);
-        const slotEndMinutes = toUtcMinutes(endHour, endMinute, offsetMinutes);
-
-        const slotStart = new Date(dayStart);
-        slotStart.setUTCMinutes(slotStartMinutes);
-
-        const slotEnd = new Date(dayStart);
-        slotEnd.setUTCMinutes(slotEndMinutes);
+        const slotStart = zonedDateTimeToUtc(
+          year,
+          month,
+          day,
+          startHour,
+          startMinute,
+          mentorTimezone,
+        );
+        const slotEnd = zonedDateTimeToUtc(
+          year,
+          month,
+          day,
+          endHour,
+          endMinute,
+          mentorTimezone,
+        );
 
         if (slotStart < slotEnd) {
-          if (slotStart < fromDate) {
-            const diff = fromDate.getTime() - slotStart.getTime();
+          let currentSlotMs = slotStart.getTime();
+          if (currentSlotMs < fromDate.getTime()) {
+            const diff = fromDate.getTime() - currentSlotMs;
             const remainder = diff % durationMs;
-            slotStart.setTime(slotStart.getTime() + diff + (remainder === 0 ? 0 : durationMs - remainder));
+            currentSlotMs +=
+              diff + (remainder === 0 ? 0 : durationMs - remainder);
           }
 
-          while (slotStart.getTime() + durationMs <= slotEnd.getTime() && slotStart <= toDate) {
-            // Must satisfy advance notice cutoff
-            if (slotStart.getTime() >= earliestBookable.getTime()) {
-              const displayTime = slotStart.toLocaleString('en-US', {
-                timeZone: timezone,
-                month: 'short',
-                day: 'numeric',
-                hour: 'numeric',
-                minute: '2-digit',
-              });
+          while (
+            currentSlotMs + durationMs <= slotEnd.getTime() &&
+            currentSlotMs <= toDate.getTime()
+          ) {
+            if (currentSlotMs >= earliestBookable.getTime()) {
+              const dt = new Date(currentSlotMs);
+              const iso = dt.toISOString();
+              if (!seenUtc.has(iso)) {
+                seenUtc.add(iso);
+                const displayTime = dt.toLocaleString('en-US', {
+                  timeZone: timezone,
+                  month: 'short',
+                  day: 'numeric',
+                  hour: 'numeric',
+                  minute: '2-digit',
+                });
 
-              slots.push({
-                slotUtc: slotStart.toISOString(),
-                displayTime,
-              });
+                slots.push({
+                  slotUtc: iso,
+                  displayTime,
+                });
+              }
             }
 
-            slotStart.setTime(slotStart.getTime() + durationMs);
+            currentSlotMs += durationMs;
           }
         }
       }
 
-      current.setUTCDate(current.getUTCDate() + 1);
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
     }
 
     if (slots.length > 0) {
@@ -170,10 +302,7 @@ export class SlotsService {
 
       const existingBookings = await this.prisma.booking.findMany({
         where: {
-          OR: [
-            { mentorId: mentor.id },
-            { mentorId: mentor.userId },
-          ],
+          OR: [{ mentorId: mentor.id }, { mentorId: mentor.userId }],
           status: { notIn: [BookingStatus.CANCELLED] },
           scheduledAt: { gte: queryStart, lte: queryEnd },
         },
@@ -219,7 +348,10 @@ export class SlotsService {
           day: '2-digit',
         }).format(dt);
         const utcDateKey = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
-        if (blackoutSet.has(mentorLocalDateParts) || blackoutSet.has(utcDateKey)) {
+        if (
+          blackoutSet.has(mentorLocalDateParts) ||
+          blackoutSet.has(utcDateKey)
+        ) {
           return false;
         }
         return true;
@@ -231,7 +363,9 @@ export class SlotsService {
     return { data: slots };
   }
 
-  private normalizeAvailability(raw: Record<string, unknown>): AvailabilityEntry[] {
+  private normalizeAvailability(
+    raw: Record<string, unknown>,
+  ): AvailabilityEntry[] {
     const entries: AvailabilityEntry[] = [];
 
     const formatA = raw as AvailabilityFormatA;
@@ -239,8 +373,16 @@ export class SlotsService {
 
     if ('slots' in raw && Array.isArray(formatB.slots)) {
       for (const entry of formatB.slots) {
-        if (entry && typeof entry === 'object' && 'day' in entry && 'startTime' in entry && 'endTime' in entry) {
-          const day = DAY_ALIASES[String(entry.day).toLowerCase()] ?? String(entry.day).toLowerCase();
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          'day' in entry &&
+          'startTime' in entry &&
+          'endTime' in entry
+        ) {
+          const day =
+            DAY_ALIASES[String(entry.day).toLowerCase()] ??
+            String(entry.day).toLowerCase();
           entries.push({
             day,
             startTime: String(entry.startTime),
@@ -251,12 +393,25 @@ export class SlotsService {
       return entries;
     }
 
-    const dayKeys = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+    const dayKeys = [
+      'monday',
+      'tuesday',
+      'wednesday',
+      'thursday',
+      'friday',
+      'saturday',
+      'sunday',
+    ];
     for (const dayKey of dayKeys) {
       const value = formatA[dayKey];
       if (Array.isArray(value)) {
         for (const window of value) {
-          if (window && typeof window === 'object' && 'start' in window && 'end' in window) {
+          if (
+            window &&
+            typeof window === 'object' &&
+            'start' in window &&
+            'end' in window
+          ) {
             entries.push({
               day: dayKey,
               startTime: String(window.start),

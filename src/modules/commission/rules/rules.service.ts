@@ -6,6 +6,12 @@ export interface CommissionRule {
   source: 'PLATFORM_DEFAULT' | 'CATEGORY_OVERRIDE' | 'MENTOR_CUSTOM';
 }
 
+export const COMMISSION_SETTING_KEYS = [
+  'global_commission_rate',
+  'platform_commission_percent',
+  'commission_percentage',
+] as const;
+
 @Injectable()
 export class RulesService {
   private readonly logger = new Logger(RulesService.name);
@@ -13,30 +19,25 @@ export class RulesService {
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * Get effective commission rate for a transaction
+   * Get effective commission rate for a transaction.
+   * Lookup order: global_commission_rate -> platform_commission_percent -> commission_percentage -> 15%
    */
-  async getEffectiveRate(mentorProfileId?: string): Promise<CommissionRule> {
-    // 1. Check primary platform configuration key: global_commission_rate
-    const primarySetting = await this.prisma.platformSetting.findUnique({
-      where: { key: 'global_commission_rate' },
+  async getEffectiveRate(_mentorProfileId?: string): Promise<CommissionRule> {
+    const settings = await this.prisma.platformSetting.findMany({
+      where: {
+        key: { in: [...COMMISSION_SETTING_KEYS] },
+      },
     });
 
-    if (primarySetting?.value) {
-      const parsed = parseFloat(primarySetting.value);
-      if (!isNaN(parsed) && parsed >= 0 && parsed <= 100) {
-        return { rate: parsed, source: 'PLATFORM_DEFAULT' };
-      }
-    }
+    const byKey = new Map(settings.map((s) => [s.key, s.value]));
 
-    // 2. Fallback key: platform_commission_percent
-    const fallbackSetting = await this.prisma.platformSetting.findUnique({
-      where: { key: 'platform_commission_percent' },
-    });
-
-    if (fallbackSetting?.value) {
-      const parsed = parseFloat(fallbackSetting.value);
-      if (!isNaN(parsed) && parsed >= 0 && parsed <= 100) {
-        return { rate: parsed, source: 'PLATFORM_DEFAULT' };
+    for (const key of COMMISSION_SETTING_KEYS) {
+      const value = byKey.get(key);
+      if (value !== undefined) {
+        const parsed = parseFloat(value);
+        if (!isNaN(parsed) && parsed >= 0 && parsed <= 100) {
+          return { rate: parsed, source: 'PLATFORM_DEFAULT' };
+        }
       }
     }
 

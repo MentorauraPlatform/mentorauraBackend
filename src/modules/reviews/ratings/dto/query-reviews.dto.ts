@@ -18,7 +18,11 @@ export class QueryReviewsDto {
   @Max(50)
   limit?: number = 10;
 
-  @ApiPropertyOptional({ description: 'Only show reviews with this star rating', minimum: 1, maximum: 5 })
+  @ApiPropertyOptional({
+    description: 'Only show reviews with this star rating',
+    minimum: 1,
+    maximum: 5,
+  })
   @IsOptional()
   @Type(() => Number)
   @IsInt()

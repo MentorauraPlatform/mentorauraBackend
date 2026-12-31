@@ -4,6 +4,7 @@ import {
   Post,
   Patch,
   Param,
+  ParseUUIDPipe,
   Body,
   UseGuards,
 } from '@nestjs/common';
@@ -24,6 +25,8 @@ import {
   CreateBookingDto,
   CancelBookingDto,
   NoShowBookingDto,
+  RescheduleBookingDto,
+  UpdateSessionNotesDto,
 } from './dto/booking.dto';
 
 @ApiTags('Scheduling Bookings')
@@ -33,7 +36,7 @@ export class BookingsController {
   constructor(private readonly bookingsService: BookingsService) {}
 
   @Post()
-  @Roles(Role.MENTEE)
+  @Roles(Role.MENTEE, Role.MENTOR)
   @ApiOperation({ summary: 'Book a session slot' })
   @ApiBearerAuth('access-token')
   @ApiResponse({ status: 201, description: 'Booking created' })
@@ -62,12 +65,14 @@ export class BookingsController {
 
   @Get('quota/:mentorshipId')
   @Roles(Role.MENTEE, Role.MENTOR)
-  @ApiOperation({ summary: 'Get booking quota and remaining sessions for a mentorship' })
+  @ApiOperation({
+    summary: 'Get booking quota and remaining sessions for a mentorship',
+  })
   @ApiBearerAuth('access-token')
   @ApiResponse({ status: 200, description: 'Quota retrieved' })
   getBookingQuota(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('mentorshipId') mentorshipId: string,
+    @Param('mentorshipId', ParseUUIDPipe) mentorshipId: string,
   ) {
     return this.bookingsService.getBookingQuota(user.userId, mentorshipId);
   }
@@ -78,8 +83,44 @@ export class BookingsController {
   @ApiBearerAuth('access-token')
   @ApiResponse({ status: 200, description: 'Booking retrieved' })
   @ApiResponse({ status: 404, description: 'Booking not found' })
-  getBooking(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string) {
+  getBooking(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     return this.bookingsService.findOne(id, user.userId);
+  }
+
+  @Patch(':id/reschedule')
+  @Roles(Role.MENTEE, Role.MENTOR)
+  @ApiOperation({ summary: 'Reschedule a scheduled booking' })
+  @ApiBearerAuth('access-token')
+  @ApiResponse({ status: 200, description: 'Booking rescheduled' })
+  @ApiResponse({ status: 400, description: 'Invalid reschedule request' })
+  @ApiResponse({ status: 404, description: 'Booking not found' })
+  @ApiResponse({
+    status: 409,
+    description: 'Requested slot conflicts with an existing booking',
+  })
+  rescheduleBooking(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RescheduleBookingDto,
+  ) {
+    return this.bookingsService.rescheduleBooking(id, user.userId, dto);
+  }
+
+  @Patch(':id/notes')
+  @Roles(Role.MENTEE, Role.MENTOR)
+  @ApiOperation({ summary: 'Save or update session notes for a booking' })
+  @ApiBearerAuth('access-token')
+  @ApiResponse({ status: 200, description: 'Session notes updated' })
+  @ApiResponse({ status: 404, description: 'Booking not found' })
+  updateSessionNotes(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateSessionNotesDto,
+  ) {
+    return this.bookingsService.updateSessionNotes(id, user.userId, dto);
   }
 
   @Patch(':id/cancel')
@@ -91,7 +132,7 @@ export class BookingsController {
   @ApiResponse({ status: 404, description: 'Booking not found' })
   cancelBooking(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: CancelBookingDto,
   ) {
     return this.bookingsService.cancelBooking(id, user.userId, dto);
@@ -106,7 +147,7 @@ export class BookingsController {
   @ApiResponse({ status: 404, description: 'Booking not found' })
   completeBooking(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.bookingsService.completeBooking(id, user.userId);
   }
@@ -120,7 +161,7 @@ export class BookingsController {
   @ApiResponse({ status: 404, description: 'Booking not found' })
   reportNoShow(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: NoShowBookingDto,
   ) {
     return this.bookingsService.reportNoShow(id, user.userId, dto);

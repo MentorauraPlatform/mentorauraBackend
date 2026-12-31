@@ -3,18 +3,43 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { SearchMentorsQueryDto } from './dto/search-mentors-query.dto';
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 @Injectable()
 export class SearchService {
   constructor(private readonly prisma: PrismaService) {}
 
   async searchMentors(dto: SearchMentorsQueryDto) {
     const page = dto.page ?? 1;
-    const limit = dto.limit ?? 20;
+    const limit = Math.min(50, Math.max(1, dto.limit ?? 20));
     const skip = (page - 1) * limit;
+
+    const userFilter: Prisma.UserWhereInput = { isActive: true };
+
+    if (dto.skill && dto.skill.trim().length > 0) {
+      const trimmed = dto.skill.trim();
+      const skillOr: Prisma.UserSkillWhereInput[] = [
+        {
+          skill: {
+            name: { contains: trimmed, mode: 'insensitive' },
+          },
+        },
+      ];
+      if (UUID_REGEX.test(trimmed)) {
+        skillOr.unshift({ skillId: trimmed });
+      }
+      userFilter.userSkills = {
+        some: {
+          OR: skillOr,
+        },
+      };
+    }
 
     const whereClause: Prisma.MentorProfileWhereInput = {
       isVerified: true,
       onboardingStatus: 'COMPLETE',
+      user: userFilter,
     };
 
     if (dto.q && dto.q.trim().length > 0) {
@@ -33,23 +58,6 @@ export class SearchService {
         some: {
           category: {
             slug: dto.category.trim(),
-          },
-        },
-      };
-    }
-
-    if (dto.skill && dto.skill.trim().length > 0) {
-      whereClause.user = {
-        userSkills: {
-          some: {
-            OR: [
-              { skillId: dto.skill.trim() },
-              {
-                skill: {
-                  name: { contains: dto.skill.trim(), mode: 'insensitive' },
-                },
-              },
-            ],
           },
         },
       };
@@ -77,11 +85,6 @@ export class SearchService {
             where: { isActive: true },
             orderBy: { priceAmount: 'asc' },
           },
-          reviews: {
-            select: {
-              rating: true,
-            },
-          },
         },
       }),
     ]);
@@ -96,13 +99,7 @@ export class SearchService {
         activePlans.length > 0 ? activePlans[0].priceAmount : null;
       const currency = activePlans.length > 0 ? activePlans[0].currency : 'XAF';
 
-      const ratings = m.reviews.map((r) => r.rating);
-      const avgRating =
-        ratings.length > 0
-          ? (
-              ratings.reduce((acc, curr) => acc + curr, 0) / ratings.length
-            ).toFixed(1)
-          : null;
+      const avgRating = m.reviewCount > 0 ? m.ratingAvg.toFixed(1) : null;
 
       const skills = m.user.userSkills.map((us) => ({
         id: us.skill.id,
@@ -124,7 +121,7 @@ export class SearchService {
         startingPrice,
         currency,
         avgRating,
-        reviewCount: ratings.length,
+        reviewCount: m.reviewCount,
         skills: skills.slice(0, 5),
         plansCount: activePlans.length,
       };
@@ -142,10 +139,7 @@ export class SearchService {
   }
 
   async getMentorBySlugOrId(slugOrId: string) {
-    const isUuid =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-        slugOrId,
-      );
+    const isUuid = UUID_REGEX.test(slugOrId);
     const mentor = await this.prisma.mentorProfile.findFirst({
       where: {
         OR: isUuid
@@ -153,6 +147,7 @@ export class SearchService {
           : [{ slug: slugOrId }],
         isVerified: true,
         onboardingStatus: 'COMPLETE',
+        user: { isActive: true },
       },
       include: {
         user: {
@@ -201,13 +196,8 @@ export class SearchService {
       priceAmount: Number(p.priceAmount),
     }));
 
-    const ratings = mentor.reviews.map((r) => r.rating);
     const avgRating =
-      ratings.length > 0
-        ? (
-            ratings.reduce((acc, curr) => acc + curr, 0) / ratings.length
-          ).toFixed(1)
-        : null;
+      mentor.reviewCount > 0 ? mentor.ratingAvg.toFixed(1) : null;
 
     const skills = mentor.user.userSkills.map((us) => ({
       id: us.skill.id,
@@ -230,7 +220,7 @@ export class SearchService {
       availability: mentor.availability,
       isVerified: mentor.isVerified,
       avgRating,
-      reviewCount: ratings.length,
+      reviewCount: mentor.reviewCount,
       categories,
       skills,
       plans,

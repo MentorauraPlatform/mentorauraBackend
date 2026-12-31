@@ -94,7 +94,12 @@ describe('ApplicationsService', () => {
         id: 'plan-1',
         mentorId: 'mentor-prof-1',
         isActive: true,
-        mentor: { isVerified: true, onboardingStatus: 'COMPLETE' },
+        mentor: {
+          userId: 'mentor-user-1',
+          isVerified: true,
+          onboardingStatus: 'COMPLETE',
+          user: { id: 'mentor-user-1', isActive: true },
+        },
       });
 
       prisma.mentorshipApplication.findFirst.mockResolvedValue({
@@ -112,9 +117,15 @@ describe('ApplicationsService', () => {
         id: 'plan-1',
         mentorId: 'mentor-prof-1',
         isActive: true,
-        mentor: { isVerified: true, onboardingStatus: 'COMPLETE' },
+        mentor: {
+          userId: 'mentor-user-1',
+          isVerified: true,
+          onboardingStatus: 'COMPLETE',
+          user: { id: 'mentor-user-1', isActive: true },
+        },
       });
       prisma.mentorshipApplication.findFirst.mockResolvedValue(null);
+      prisma.mentorship.findFirst.mockResolvedValue(null);
       prisma.mentorshipApplication.create.mockResolvedValue({
         id: 'app-1',
         menteeId: 'mentee-1',
@@ -132,14 +143,19 @@ describe('ApplicationsService', () => {
       expect(result.data.id).toBe('app-1');
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'mentorship.application.submitted',
-        expect.objectContaining({ applicationId: 'app-1', menteeId: 'mentee-1' }),
+        expect.objectContaining({
+          applicationId: 'app-1',
+          menteeId: 'mentee-1',
+        }),
       );
     });
   });
 
   describe('getMentorApplications', () => {
     it('should resolve mentorProfileId and fetch mentor applications', async () => {
-      prisma.mentorProfile.findUnique.mockResolvedValue({ id: 'mentor-prof-1' });
+      prisma.mentorProfile.findUnique.mockResolvedValue({
+        id: 'mentor-prof-1',
+      });
       prisma.mentorshipApplication.findMany.mockResolvedValue([
         { id: 'app-1', mentorId: 'mentor-prof-1' },
       ]);
@@ -161,7 +177,9 @@ describe('ApplicationsService', () => {
 
   describe('acceptApplication', () => {
     it('should throw ForbiddenException if mentor profile does not match application', async () => {
-      prisma.mentorProfile.findUnique.mockResolvedValue({ id: 'mentor-prof-1' });
+      prisma.mentorProfile.findUnique.mockResolvedValue({
+        id: 'mentor-prof-1',
+      });
       prisma.mentorshipApplication.findUnique.mockResolvedValue({
         id: 'app-1',
         mentorId: 'different-mentor-prof',
@@ -174,7 +192,9 @@ describe('ApplicationsService', () => {
     });
 
     it('should accept application, create INTRO mentorship, and emit accepted event', async () => {
-      prisma.mentorProfile.findUnique.mockResolvedValue({ id: 'mentor-prof-1' });
+      prisma.mentorProfile.findUnique.mockResolvedValue({
+        id: 'mentor-prof-1',
+      });
       prisma.mentorshipApplication.findUnique.mockResolvedValue({
         id: 'app-1',
         menteeId: 'mentee-1',
@@ -186,7 +206,8 @@ describe('ApplicationsService', () => {
       prisma.$transaction.mockImplementation(async (callback: any) => {
         return callback({
           mentorshipApplication: {
-            update: jest.fn().mockResolvedValue({
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            findUniqueOrThrow: jest.fn().mockResolvedValue({
               id: 'app-1',
               status: MentorshipApplicationStatus.ACCEPTED,
             }),
@@ -220,9 +241,16 @@ describe('ApplicationsService', () => {
         menteeId: 'mentee-1',
         status: MentorshipApplicationStatus.PENDING,
       });
-      prisma.mentorshipApplication.update.mockResolvedValue({
-        id: 'app-1',
-        status: MentorshipApplicationStatus.WITHDRAWN,
+      prisma.$transaction.mockImplementation(async (callback: any) => {
+        return callback({
+          mentorshipApplication: {
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            findUniqueOrThrow: jest.fn().mockResolvedValue({
+              id: 'app-1',
+              status: MentorshipApplicationStatus.WITHDRAWN,
+            }),
+          },
+        });
       });
 
       const result = await service.withdrawApplication('mentee-1', 'app-1');
@@ -230,7 +258,10 @@ describe('ApplicationsService', () => {
       expect(result.data.status).toBe(MentorshipApplicationStatus.WITHDRAWN);
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'mentorship.application.withdrawn',
-        expect.objectContaining({ applicationId: 'app-1', menteeId: 'mentee-1' }),
+        expect.objectContaining({
+          applicationId: 'app-1',
+          menteeId: 'mentee-1',
+        }),
       );
     });
 

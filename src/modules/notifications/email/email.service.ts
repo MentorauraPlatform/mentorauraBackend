@@ -1,36 +1,105 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as nodemailer from 'nodemailer';
+import { EmailQueueService } from '../../../common/services/email-queue.service';
+
+function escapeHtml(input: string): string {
+  return String(input)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 @Injectable()
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
-  private transporter: nodemailer.Transporter;
+  private transporter: nodemailer.Transporter | null = null;
 
-  constructor(private readonly configService: ConfigService) {
-    const host = this.configService.get<string>('SMTP_HOST', 'smtp.gmail.com');
+  constructor(
+    private readonly configService: ConfigService,
+    @Optional() private readonly emailQueueService?: EmailQueueService,
+  ) {
+    const host = this.configService.get<string>('SMTP_HOST');
     const port = Number(this.configService.get<number>('SMTP_PORT', 587));
     const user =
       this.configService.get<string>('EMAIL_HOST_USER') ||
-      this.configService.get<string>('SMTP_USER', 'nebcode26@gmail.com');
+      this.configService.get<string>('SMTP_USER');
     const pass =
       this.configService.get<string>('EMAIL_HOST_PASSWORD') ||
-      this.configService.get<string>('SMTP_PASS', 'ynvo gdsy tsbq gwir');
+      this.configService.get<string>('SMTP_PASS');
 
-    this.transporter = nodemailer.createTransport({
-      host,
-      port,
-      secure: port === 465,
-      auth: { user, pass },
-      tls: { rejectUnauthorized: false },
-    });
+    if (host && user && pass) {
+      this.transporter = nodemailer.createTransport({
+        host,
+        port,
+        secure: port === 465,
+        auth: { user, pass },
+      });
+    } else {
+      this.logger.warn(
+        'SMTP credentials are not configured (SMTP_HOST / SMTP_USER / SMTP_PASS). Outbound notification emails will be skipped.',
+      );
+    }
   }
 
-  private getBaseEmail(content: string): string {
-    const frontendUrl = this.configService.get<string>(
+  private getPrimaryFrontendUrl(): string {
+    const raw = this.configService.get<string>(
       'FRONTEND_URL',
       'https://mentoraura.com',
     );
+    const first = raw
+      .split(',')
+      .map((u) => u.trim().replace(/\/$/, ''))
+      .find(Boolean);
+    return first || 'https://mentoraura.com';
+  }
+
+  private getFromAddress(): string {
+    return this.configService.get<string>(
+      'EMAIL_FROM',
+      'MentorAura <no-reply@mentoraura.com>',
+    );
+  }
+
+  private async dispatchEmail(
+    to: string,
+    subject: string,
+    html: string,
+    label: string,
+  ): Promise<boolean> {
+    if (this.emailQueueService) {
+      return this.emailQueueService.enqueueOrSend({
+        from: this.getFromAddress(),
+        to,
+        subject,
+        html,
+      });
+    }
+
+    if (!this.transporter) {
+      this.logger.debug(`Skipping ${label} to ${to} (SMTP not configured)`);
+      return false;
+    }
+
+    try {
+      await this.transporter.sendMail({
+        from: this.getFromAddress(),
+        to,
+        subject,
+        html,
+      });
+      this.logger.log(`${label} sent to ${to}`);
+      return true;
+    } catch (err: any) {
+      this.logger.error(`Failed to send ${label} to ${to}: ${err?.message}`);
+      return false;
+    }
+  }
+
+  private getBaseEmail(content: string): string {
+    const frontendUrl = escapeHtml(this.getPrimaryFrontendUrl());
     return `
       <!DOCTYPE html>
       <html>
@@ -45,7 +114,7 @@ export class EmailService {
             p { color: #64748B; font-size: 15px; line-height: 1.6; margin-bottom: 24px; }
             .btn { display: inline-block; background-color: #F97316; color: #ffffff !important; font-weight: 700; font-size: 15px; padding: 14px 28px; border-radius: 12px; text-decoration: none; }
             .box { background-color: #FFF7ED; border-left: 4px solid #F97316; padding: 16px; border-radius: 8px; margin: 20px 0; color: #9A3412; font-size: 14px; }
-            .footer { margin-top: 32px; pt: 24px; border-top: 1px solid #F1F5F9; font-size: 12px; color: #94A3B8; text-align: center; }
+            .footer { margin-top: 32px; padding-top: 24px; border-top: 1px solid #F1F5F9; font-size: 12px; color: #94A3B8; text-align: center; }
           </style>
         </head>
         <body>
@@ -53,7 +122,7 @@ export class EmailService {
             <a href="${frontendUrl}" class="logo">Mentor<span>Aura</span></a>
             ${content}
             <div class="footer">
-              © ${new Date().getFullYear()} MentorAura Inc. All rights reserved.
+              &copy; ${new Date().getFullYear()} MentorAura Inc. All rights reserved.
             </div>
           </div>
         </body>
@@ -68,27 +137,33 @@ export class EmailService {
     messagePreview: string,
     conversationId: string,
   ): Promise<boolean> {
-    const frontendUrl = this.configService.get<string>(
-      'FRONTEND_URL',
-      'https://mentoraura.com',
-    );
-    const chatUrl = `${frontendUrl}/dashboard/messages?conversationId=${conversationId}`;
-    const from = this.configService.get<string>(
-      'EMAIL_FROM',
-      'Nebcode <nebcode26@gmail.com>',
+    if (!this.transporter && !this.emailQueueService?.isConfigured()) {
+      this.logger.debug(
+        `Skipping offline message email to ${to} (SMTP not configured)`,
+      );
+      return false;
+    }
+
+    const frontendUrl = this.getPrimaryFrontendUrl();
+    const chatUrl = escapeHtml(
+      `${frontendUrl}/dashboard/messages?conversationId=${encodeURIComponent(conversationId)}`,
     );
 
-    const safePreview =
+    const truncatedPreview =
       messagePreview.length > 180
         ? `${messagePreview.slice(0, 180)}...`
         : messagePreview;
 
+    const safeSender = escapeHtml(senderName);
+    const safeRecipient = escapeHtml(recipientName);
+    const safePreview = escapeHtml(truncatedPreview);
+
     const content = `
-      <h1>New message from ${senderName}</h1>
-      <p>Hi ${recipientName},</p>
+      <h1>New message from ${safeSender}</h1>
+      <p>Hi ${safeRecipient},</p>
       <p>You received a new message on MentorAura while you were offline:</p>
       <div class="box">
-        <strong>${senderName}:</strong> "${safePreview}"
+        <strong>${safeSender}:</strong> &ldquo;${safePreview}&rdquo;
       </div>
       <div style="text-align: center; margin: 28px 0;">
         <a href="${chatUrl}" class="btn">Reply on MentorAura</a>
@@ -96,19 +171,12 @@ export class EmailService {
       <p style="font-size: 13px;">Log in to your dashboard to continue the conversation.</p>
     `;
 
-    try {
-      await this.transporter.sendMail({
-        from,
-        to,
-        subject: `💬 New message from ${senderName} on MentorAura`,
-        html: this.getBaseEmail(content),
-      });
-      this.logger.log(`Offline message alert sent to ${to}`);
-      return true;
-    } catch (err: any) {
-      this.logger.error(`Failed to send offline message email to ${to}: ${err?.message}`);
-      return false;
-    }
+    return this.dispatchEmail(
+      to,
+      `New message from ${senderName.replace(/[\r\n]/g, ' ')} on MentorAura`,
+      this.getBaseEmail(content),
+      'offline message email',
+    );
   }
 
   async sendBookingConfirmation(
@@ -118,39 +186,38 @@ export class EmailService {
     scheduledAt: Date,
     meetingLink: string,
   ): Promise<boolean> {
-    const from = this.configService.get<string>(
-      'EMAIL_FROM',
-      'Nebcode <nebcode26@gmail.com>',
-    );
+    if (!this.transporter && !this.emailQueueService?.isConfigured()) {
+      this.logger.debug(
+        `Skipping booking confirmation email to ${to} (SMTP not configured)`,
+      );
+      return false;
+    }
 
-    const formattedDate = scheduledAt.toUTCString();
+    const safeRecipient = escapeHtml(recipientName);
+    const safePartner = escapeHtml(partnerName);
+    const safeDate = escapeHtml(scheduledAt.toUTCString());
+    const safeLink = escapeHtml(meetingLink);
 
     const content = `
-      <h1 style="color: #059669;">Session Booking Confirmed 📅</h1>
-      <p>Hi ${recipientName},</p>
-      <p>Your mentorship session with <strong>${partnerName}</strong> is confirmed!</p>
+      <h1 style="color: #059669;">Session Booking Confirmed</h1>
+      <p>Hi ${safeRecipient},</p>
+      <p>Your mentorship session with <strong>${safePartner}</strong> is confirmed!</p>
       <div class="box" style="border-left-color: #059669; background-color: #ECFDF5; color: #065F46;">
-        <p style="margin: 0 0 8px 0;"><strong>Scheduled Time (UTC):</strong> ${formattedDate}</p>
-        <p style="margin: 0;"><strong>Video Meeting Room:</strong> <a href="${meetingLink}" style="color: #059669; font-weight: bold;">Join Video Call</a></p>
+        <p style="margin: 0 0 8px 0;"><strong>Scheduled Time (UTC):</strong> ${safeDate}</p>
+        <p style="margin: 0;"><strong>Video Meeting Room:</strong> <a href="${safeLink}" style="color: #059669; font-weight: bold;">Join Video Call</a></p>
       </div>
       <div style="text-align: center; margin: 28px 0;">
-        <a href="${meetingLink}" class="btn" style="background-color: #059669;">Join Meeting Room</a>
+        <a href="${safeLink}" class="btn" style="background-color: #059669;">Join Meeting Room</a>
       </div>
       <p style="font-size: 13px;">Please make sure your camera and microphone are tested before the call.</p>
     `;
 
-    try {
-      await this.transporter.sendMail({
-        from,
-        to,
-        subject: `📅 Booking Confirmed with ${partnerName} - MentorAura`,
-        html: this.getBaseEmail(content),
-      });
-      return true;
-    } catch (err: any) {
-      this.logger.error(`Failed to send booking confirmation email to ${to}: ${err?.message}`);
-      return false;
-    }
+    return this.dispatchEmail(
+      to,
+      `Booking Confirmed with ${partnerName.replace(/[\r\n]/g, ' ')} - MentorAura`,
+      this.getBaseEmail(content),
+      'booking confirmation email',
+    );
   }
 
   async sendBookingCancellation(
@@ -160,32 +227,33 @@ export class EmailService {
     scheduledAt: Date,
     reason: string,
   ): Promise<boolean> {
-    const from = this.configService.get<string>(
-      'EMAIL_FROM',
-      'Nebcode <nebcode26@gmail.com>',
-    );
+    if (!this.transporter && !this.emailQueueService?.isConfigured()) {
+      this.logger.debug(
+        `Skipping booking cancellation email to ${to} (SMTP not configured)`,
+      );
+      return false;
+    }
+
+    const safeRecipient = escapeHtml(recipientName);
+    const safePartner = escapeHtml(partnerName);
+    const safeDate = escapeHtml(scheduledAt.toUTCString());
+    const safeReason = escapeHtml(reason);
 
     const content = `
       <h1 style="color: #E11D48;">Session Cancelled</h1>
-      <p>Hi ${recipientName},</p>
-      <p>Your mentorship session with <strong>${partnerName}</strong> scheduled for ${scheduledAt.toUTCString()} has been cancelled.</p>
+      <p>Hi ${safeRecipient},</p>
+      <p>Your mentorship session with <strong>${safePartner}</strong> scheduled for ${safeDate} has been cancelled.</p>
       <div class="box" style="border-left-color: #E11D48; background-color: #FFF1F2; color: #9F1239;">
-        <strong>Reason:</strong> ${reason}
+        <strong>Reason:</strong> ${safeReason}
       </div>
       <p>If you would like to reschedule, please visit the mentor profile to book a new available time slot.</p>
     `;
 
-    try {
-      await this.transporter.sendMail({
-        from,
-        to,
-        subject: `⚠️ Session with ${partnerName} Cancelled - MentorAura`,
-        html: this.getBaseEmail(content),
-      });
-      return true;
-    } catch (err: any) {
-      this.logger.error(`Failed to send cancellation email to ${to}: ${err?.message}`);
-      return false;
-    }
+    return this.dispatchEmail(
+      to,
+      `Session with ${partnerName.replace(/[\r\n]/g, ' ')} Cancelled - MentorAura`,
+      this.getBaseEmail(content),
+      'booking cancellation email',
+    );
   }
 }

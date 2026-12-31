@@ -1,5 +1,16 @@
-import { Controller, Get, Param, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
+import {
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  UseGuards,
+} from '@nestjs/common';
+import {
+  ApiTags,
+  ApiOperation,
+  ApiResponse,
+  ApiBearerAuth,
+} from '@nestjs/swagger';
 import { SessionsService } from './sessions.service';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import type { CurrentUserPayload } from '../../../common/decorators/current-user.decorator';
@@ -19,9 +30,8 @@ export class SessionsController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   findSessions(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
-    const role = user.role?.toLowerCase() === 'mentor' ? 'mentor' : 'mentee';
-    return this.sessionsService.findForMentorship(id, user.userId, role);
+    return this.sessionsService.findForMentorship(id, user.userId);
   }
 }

@@ -10,9 +10,10 @@ export class DiscoveryService {
       where: {
         isVerified: true,
         onboardingStatus: 'COMPLETE',
+        user: { isActive: true },
       },
       take: 6,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ ratingAvg: 'desc' }, { createdAt: 'desc' }],
       include: {
         user: {
           select: {
@@ -27,9 +28,6 @@ export class DiscoveryService {
           where: { isActive: true },
           orderBy: { priceAmount: 'asc' },
         },
-        reviews: {
-          select: { rating: true },
-        },
       },
     });
 
@@ -42,14 +40,7 @@ export class DiscoveryService {
       const startingPrice =
         activePlans.length > 0 ? activePlans[0].priceAmount : null;
       const currency = activePlans.length > 0 ? activePlans[0].currency : 'XAF';
-
-      const ratings = m.reviews.map((r) => r.rating);
-      const avgRating =
-        ratings.length > 0
-          ? (
-              ratings.reduce((acc, curr) => acc + curr, 0) / ratings.length
-            ).toFixed(1)
-          : null;
+      const avgRating = m.reviewCount > 0 ? m.ratingAvg.toFixed(1) : null;
 
       const skills = m.user.userSkills.map((us) => ({
         id: us.skill.id,
@@ -68,36 +59,39 @@ export class DiscoveryService {
         startingPrice,
         currency,
         avgRating,
+        reviewCount: m.reviewCount,
         skills: skills.slice(0, 3),
       };
     });
   }
 
   async getPlatformStats() {
-    const [mentorCount, sessionCount, reviews] = await Promise.all([
+    const [mentorCount, sessionCount, reviewAgg] = await Promise.all([
       this.prisma.mentorProfile.count({
-        where: { isVerified: true, onboardingStatus: 'COMPLETE' },
+        where: {
+          isVerified: true,
+          onboardingStatus: 'COMPLETE',
+          user: { isActive: true },
+        },
       }),
       this.prisma.booking.count({
         where: { status: 'COMPLETED' },
       }),
-      this.prisma.review.findMany({
-        select: { rating: true },
+      this.prisma.review.aggregate({
+        _avg: { rating: true },
+        _count: { _all: true },
       }),
     ]);
 
-    const activeMentors = Math.max(mentorCount, 500);
-    const completedSessions = Math.max(sessionCount, 20000);
-    
-    let satisfactionRate = 99;
-    if (reviews.length > 0) {
-      const avg = reviews.reduce((sum, r) => sum + r.rating, 0) / reviews.length;
-      satisfactionRate = Math.round((avg / 5) * 100);
-    }
+    const avgRating = reviewAgg._avg.rating;
+    const satisfactionRate =
+      reviewAgg._count._all > 0 && avgRating !== null
+        ? Math.round((avgRating / 5) * 100)
+        : 0;
 
     return {
-      activeMentors,
-      completedSessions,
+      activeMentors: mentorCount,
+      completedSessions: sessionCount,
       satisfactionRate,
     };
   }

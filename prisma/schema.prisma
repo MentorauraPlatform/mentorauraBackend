@@ -130,7 +130,6 @@ model Skill {
 
   userSkills UserSkill[]
 
-  @@index([name], map: "idx_skills_name")
   @@map("skills")
 }
 
@@ -166,6 +165,8 @@ model User {
   passwordResetOtpAttempts  Int            @default(0) @map("password_reset_otp_attempts")
   invitationToken           String?        @map("invitation_token") @db.VarChar(255)
   invitationExpires         DateTime?      @map("invitation_expires") @db.Timestamptz(6)
+  tokenVersion              Int            @default(0) @map("token_version")
+  deletedAt                 DateTime?      @map("deleted_at") @db.Timestamptz(6)
   createdAt                 DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt                 DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -187,7 +188,9 @@ model User {
   moderationReports           ModerationReport[] @relation("UserReports")
   notifications               Notification[]
 
-  @@index([email], map: "idx_users_email")
+  @@index([emailVerificationToken], map: "idx_users_email_verification_token")
+  @@index([invitationToken], map: "idx_users_invitation_token")
+  @@index([role, isActive], map: "idx_users_role_active")
   @@map("users")
 }
 
@@ -200,8 +203,11 @@ model AdminAuditLog {
   ipAddress String?  @map("ip_address") @db.VarChar(45)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  admin User @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  admin User @relation(fields: [adminId], references: [id], onDelete: Restrict)
 
+  @@index([adminId, createdAt], map: "idx_admin_audit_admin_created")
+  @@index([targetId], map: "idx_admin_audit_target")
+  @@index([createdAt], map: "idx_admin_audit_created")
   @@map("admin_audit_logs")
 }
 
@@ -225,7 +231,6 @@ model MenteeProfile {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
 
-  @@index([userId], map: "idx_mentee_profiles_user_id")
   @@map("mentee_profiles")
 }
 model MentorProfile {
@@ -264,7 +269,8 @@ model MentorProfile {
   bookings         Booking[]        @relation("MentorBookings")
   payouts          Payout[]
 
-  @@index([userId], map: "idx_mentor_profiles_user_id")
+  @@index([isVerified, onboardingStatus], map: "idx_mentor_profiles_verified_status")
+  @@index([ratingAvg], map: "idx_mentor_profiles_rating_avg")
   @@map("mentor_profiles")
 }
 
@@ -372,27 +378,32 @@ model Session {
 }
 
 model Booking {
-  id                String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  mentorshipId      String        @map("mentorship_id") @db.Uuid
-  mentorId          String        @map("mentor_id") @db.Uuid
-  menteeId          String        @map("mentee_id") @db.Uuid
-  scheduledAt       DateTime      @map("scheduled_at") @db.Timestamptz(6)
-  durationMinutes   Int           @default(60) @map("duration_minutes")
-  status            BookingStatus @default(SCHEDULED)
-  meetingLink       String?       @map("meeting_link") @db.VarChar(512)
-  cancellationReason String?     @map("cancellation_reason") @db.Text
-  cancelledBy       String?       @map("cancelled_by") @db.VarChar(32)
-  cancelledAt       DateTime?     @map("cancelled_at") @db.Timestamptz(6)
-  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt         DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  id                 String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  mentorshipId       String        @map("mentorship_id") @db.Uuid
+  mentorId           String        @map("mentor_id") @db.Uuid
+  menteeId           String        @map("mentee_id") @db.Uuid
+  scheduledAt        DateTime      @map("scheduled_at") @db.Timestamptz(6)
+  durationMinutes    Int           @default(60) @map("duration_minutes")
+  status             BookingStatus @default(SCHEDULED)
+  meetingLink        String?       @map("meeting_link") @db.VarChar(512)
+  calendarEventId    String?       @map("calendar_event_id") @db.VarChar(255)
+  sessionNotes       String?       @map("session_notes") @db.Text
+  reminderSentAt     DateTime?     @map("reminder_sent_at") @db.Timestamptz(6)
+  cancellationReason String?       @map("cancellation_reason") @db.Text
+  cancelledBy        String?       @map("cancelled_by") @db.VarChar(32)
+  cancelledAt        DateTime?     @map("cancelled_at") @db.Timestamptz(6)
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  mentorship Mentorship @relation(fields: [mentorshipId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  mentee      User       @relation("MenteeBookings", fields: [menteeId], references: [id], onUpdate: NoAction)
-  mentor      MentorProfile @relation("MentorBookings", fields: [mentorId], references: [id], onUpdate: NoAction)
-  disputes    Dispute[]
+  mentorship Mentorship    @relation(fields: [mentorshipId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  mentee     User          @relation("MenteeBookings", fields: [menteeId], references: [id], onUpdate: NoAction)
+  mentor     MentorProfile @relation("MentorBookings", fields: [mentorId], references: [id], onUpdate: NoAction)
+  disputes   Dispute[]
 
   @@index([mentorId, scheduledAt], map: "idx_bookings_mentor_scheduled")
+  @@index([menteeId, scheduledAt], map: "idx_bookings_mentee_scheduled")
   @@index([mentorshipId], map: "idx_bookings_mentorship")
+  @@index([status, scheduledAt], map: "idx_bookings_status_scheduled")
   @@map("bookings")
 }
 
@@ -416,16 +427,30 @@ model Payment {
   userId            String     @map("user_id") @db.Uuid
   amount            BigInt
   currency          String     @default("XAF") @db.VarChar(10)
+  commissionRate    Float?     @map("commission_rate")
+  commissionAmount  BigInt?    @map("commission_amount")
   provider          String     @db.VarChar(32)
   status            String     @default("PENDING") @db.VarChar(32)
-  providerReference String?    @map("provider_reference") @db.VarChar(255)
+  providerReference String?    @unique @map("provider_reference") @db.VarChar(255)
   createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
   mentorship        Mentorship @relation(fields: [mentorshipId], references: [id], onUpdate: NoAction)
   user              User       @relation(fields: [userId], references: [id], onUpdate: NoAction)
 
   @@index([mentorshipId], map: "idx_payments_mentorship")
-  @@index([providerReference], map: "idx_payments_provider_ref")
+  @@index([userId, status], map: "idx_payments_user_status")
+  @@index([status, createdAt], map: "idx_payments_status_created")
   @@map("payments")
+}
+
+model WebhookDelivery {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  provider    String   @db.VarChar(32)
+  deliveryId  String   @unique @map("delivery_id") @db.VarChar(255)
+  event       String   @db.VarChar(100)
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(6)
+
+  @@index([provider, processedAt], map: "idx_webhook_deliveries_provider")
+  @@map("webhook_deliveries")
 }
 
 model Review {
@@ -440,7 +465,9 @@ model Review {
   mentorship   Mentorship    @relation(fields: [mentorshipId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   reviewer     User          @relation(fields: [reviewerId], references: [id], onUpdate: NoAction)
 
+  @@unique([mentorshipId, reviewerId], map: "uq_review_mentorship_reviewer")
   @@index([mentorId], map: "idx_reviews_mentor")
+  @@index([reviewerId], map: "idx_reviews_reviewer")
   @@map("reviews")
 }
 
@@ -453,15 +480,14 @@ model Conversation {
   createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt      DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  mentorship     Mentorship?  @relation(fields: [mentorshipId], references: [id], onDelete: Cascade)
-  participant1   User         @relation("ConvParticipant1", fields: [participant1Id], references: [id], onDelete: Cascade)
-  participant2   User         @relation("ConvParticipant2", fields: [participant2Id], references: [id], onDelete: Cascade)
+  mentorship     Mentorship?  @relation(fields: [mentorshipId], references: [id], onDelete: SetNull)
+  participant1   User         @relation("ConvParticipant1", fields: [participant1Id], references: [id], onDelete: Restrict)
+  participant2   User         @relation("ConvParticipant2", fields: [participant2Id], references: [id], onDelete: Restrict)
   messages       Message[]
 
   @@unique([participant1Id, participant2Id], map: "uq_conversation_participants")
   @@index([participant1Id])
   @@index([participant2Id])
-  @@index([mentorshipId])
   @@map("conversations")
 }
 
@@ -474,7 +500,7 @@ model Message {
   createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
 
   conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  sender         User         @relation("UserMessages", fields: [senderId], references: [id], onDelete: Cascade)
+  sender         User         @relation("UserMessages", fields: [senderId], references: [id], onDelete: Restrict)
   attachments    MessageAttachment[]
 
   @@index([conversationId, createdAt])
@@ -491,13 +517,13 @@ model Payout {
   accountNumber   String       @map("account_number") @db.VarChar(100)
   accountName     String?      @map("account_name") @db.VarChar(255)
   status          PayoutStatus @default(PENDING)
-  transactionRef  String?      @map("transaction_ref") @db.VarChar(255)
+  transactionRef  String?      @unique @map("transaction_ref") @db.VarChar(255)
   rejectionReason String?      @map("rejection_reason") @db.Text
   processedAt     DateTime?    @map("processed_at") @db.Timestamptz(6)
   createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  mentor          MentorProfile @relation(fields: [mentorId], references: [id], onDelete: Cascade)
+  mentor          MentorProfile @relation(fields: [mentorId], references: [id], onDelete: Restrict)
 
   @@index([mentorId])
   @@index([status])
@@ -520,12 +546,15 @@ model Dispute {
   createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  raisedBy        User          @relation("RaisedDisputes", fields: [raisedById], references: [id], onDelete: Cascade)
+  raisedBy        User          @relation("RaisedDisputes", fields: [raisedById], references: [id], onDelete: Restrict)
   targetUser      User?         @relation("TargetDisputes", fields: [targetUserId], references: [id], onDelete: SetNull)
   mentorship      Mentorship?   @relation(fields: [mentorshipId], references: [id], onDelete: SetNull)
   booking         Booking?      @relation(fields: [bookingId], references: [id], onDelete: SetNull)
 
   @@index([raisedById])
+  @@index([targetUserId])
+  @@index([mentorshipId])
+  @@index([bookingId])
   @@index([status])
   @@map("disputes")
 }
@@ -543,7 +572,7 @@ model ModerationReport {
   resolvedAt  DateTime?            @map("resolved_at") @db.Timestamptz(6)
   createdAt   DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  reporter    User                 @relation("UserReports", fields: [reporterId], references: [id], onDelete: Cascade)
+  reporter    User                 @relation("UserReports", fields: [reporterId], references: [id], onDelete: Restrict)
 
   @@index([reporterId])
   @@index([status])
@@ -562,17 +591,19 @@ model PlatformSetting {
 }
 
 model MessageAttachment {
-  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  messageId String?  @map("message_id") @db.Uuid
-  fileName  String   @map("file_name") @db.VarChar(255)
-  fileUrl   String   @map("file_url") @db.VarChar(512)
-  fileType  String   @map("file_type") @db.VarChar(100)
-  fileSize  Int      @map("file_size")
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  messageId    String?  @map("message_id") @db.Uuid
+  uploadedById String?  @map("uploaded_by_id") @db.Uuid
+  fileName     String   @map("file_name") @db.VarChar(255)
+  fileUrl      String   @map("file_url") @db.VarChar(512)
+  fileType     String   @map("file_type") @db.VarChar(100)
+  fileSize     Int      @map("file_size")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  message   Message? @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  message      Message? @relation(fields: [messageId], references: [id], onDelete: Cascade)
 
   @@index([messageId])
+  @@index([uploadedById])
   @@map("message_attachments")
 }
 

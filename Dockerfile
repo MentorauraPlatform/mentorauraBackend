@@ -31,8 +31,8 @@ COPY prisma ./prisma
 COPY src ./src
 COPY scripts ./scripts
 
-# Build NestJS application and ensure Prisma Client is generated
-RUN npm run build && npx prisma generate
+# Build NestJS application, prune devDependencies, and regenerate Prisma Client
+RUN npm run build && npm prune --omit=dev && npx prisma generate
 
 # Stage 3: Production Runner
 FROM node:20-alpine AS runner

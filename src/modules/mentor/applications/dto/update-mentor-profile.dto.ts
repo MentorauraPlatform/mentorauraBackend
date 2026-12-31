@@ -2,6 +2,7 @@ import { ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsOptional,
   IsString,
+  IsUrl,
   MaxLength,
   IsArray,
   ArrayMaxSize,
@@ -9,6 +10,7 @@ import {
   Min,
   Max,
 } from 'class-validator';
+import { IsDocumentUrl } from '../../../../common/validators/is-document-url.validator';
 
 export class UpdateMentorProfileDto {
   @ApiPropertyOptional({ example: 'Jane Doe', description: 'Full name' })
@@ -73,7 +75,10 @@ export class UpdateMentorProfileDto {
     example: 'https://linkedin.com/in/janedoe',
     description: 'LinkedIn profile URL',
   })
-  @IsString()
+  @IsUrl(
+    { protocols: ['http', 'https'], require_protocol: true },
+    { message: 'linkedinUrl must be a valid http(s) URL' },
+  )
   @IsOptional()
   @MaxLength(512)
   linkedinUrl?: string;
@@ -82,25 +87,36 @@ export class UpdateMentorProfileDto {
     example: 'https://github.com/janedoe',
     description: 'GitHub profile URL',
   })
-  @IsString()
+  @IsUrl(
+    { protocols: ['http', 'https'], require_protocol: true },
+    { message: 'githubUrl must be a valid http(s) URL' },
+  )
   @IsOptional()
   @MaxLength(512)
   githubUrl?: string;
 
   @ApiPropertyOptional({
     example: 'https://example.com/cv.pdf',
-    description: 'CV document URL',
+    description:
+      'CV document URL or internal /api/v1/uploads/document/... path',
   })
-  @IsString()
+  @IsDocumentUrl({
+    message:
+      'cvUrl must be a valid http(s) URL or internal document path (/api/v1/uploads/document/...)',
+  })
   @IsOptional()
   @MaxLength(512)
   cvUrl?: string;
 
   @ApiPropertyOptional({
     example: 'https://example.com/id.pdf',
-    description: 'ID document URL',
+    description:
+      'ID document URL or internal /api/v1/uploads/document/... path',
   })
-  @IsString()
+  @IsDocumentUrl({
+    message:
+      'idDocumentUrl must be a valid http(s) URL or internal document path (/api/v1/uploads/document/...)',
+  })
   @IsOptional()
   @MaxLength(512)
   idDocumentUrl?: string;

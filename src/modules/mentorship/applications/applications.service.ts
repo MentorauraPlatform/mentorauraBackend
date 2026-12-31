@@ -34,7 +34,13 @@ export class ApplicationsService {
   async applyToPlan(menteeId: string, dto: CreateMentorshipApplicationDto) {
     const plan = await this.prisma.plan.findUnique({
       where: { id: dto.planId },
-      include: { mentor: true },
+      include: {
+        mentor: {
+          include: {
+            user: { select: { id: true, isActive: true } },
+          },
+        },
+      },
     });
 
     if (!plan) {
@@ -48,9 +54,16 @@ export class ApplicationsService {
     if (
       !plan.mentor ||
       !plan.mentor.isVerified ||
-      plan.mentor.onboardingStatus !== 'COMPLETE'
+      plan.mentor.onboardingStatus !== 'COMPLETE' ||
+      !plan.mentor.user?.isActive
     ) {
       throw new BadRequestException('Mentor is not available for applications');
+    }
+
+    if (plan.mentor.userId === menteeId) {
+      throw new BadRequestException(
+        'You cannot apply to your own mentorship plan',
+      );
     }
 
     const existingApp: MentorshipApplication | null =
@@ -58,25 +71,14 @@ export class ApplicationsService {
         where: {
           menteeId,
           mentorId: plan.mentorId,
-          status: {
-            in: [
-              MentorshipApplicationStatus.PENDING,
-              MentorshipApplicationStatus.ACCEPTED,
-            ],
-          },
+          status: MentorshipApplicationStatus.PENDING,
         },
       });
 
     if (existingApp) {
-      if (existingApp.status === MentorshipApplicationStatus.PENDING) {
-        throw new ConflictException(
-          'You already have a pending application with this mentor.',
-        );
-      } else {
-        throw new ConflictException(
-          'You already have an accepted mentorship application with this mentor.',
-        );
-      }
+      throw new ConflictException(
+        'You already have a pending application with this mentor.',
+      );
     }
 
     const existingMentorship = await this.prisma.mentorship.findFirst({
@@ -205,9 +207,23 @@ export class ApplicationsService {
 
     const { accepted, mentorship } = await this.prisma.$transaction(
       async (tx) => {
-        const acceptedApp = await tx.mentorshipApplication.update({
-          where: { id: applicationId },
+        const updatedResult = await tx.mentorshipApplication.updateMany({
+          where: {
+            id: applicationId,
+            mentorId: mentorProfileId,
+            status: MentorshipApplicationStatus.PENDING,
+          },
           data: { status: MentorshipApplicationStatus.ACCEPTED },
+        });
+
+        if (updatedResult.count !== 1) {
+          throw new ConflictException(
+            'Application is no longer in pending status',
+          );
+        }
+
+        const acceptedApp = await tx.mentorshipApplication.findUniqueOrThrow({
+          where: { id: applicationId },
         });
 
         const newMentorship = await tx.mentorship.create({
@@ -255,9 +271,25 @@ export class ApplicationsService {
       throw new BadRequestException('Application is not in pending status');
     }
 
-    const updated = await this.prisma.mentorshipApplication.update({
-      where: { id: applicationId },
-      data: { status: MentorshipApplicationStatus.REJECTED },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const res = await tx.mentorshipApplication.updateMany({
+        where: {
+          id: applicationId,
+          mentorId: mentorProfileId,
+          status: MentorshipApplicationStatus.PENDING,
+        },
+        data: { status: MentorshipApplicationStatus.REJECTED },
+      });
+
+      if (res.count !== 1) {
+        throw new ConflictException(
+          'Application is no longer in pending status',
+        );
+      }
+
+      return tx.mentorshipApplication.findUniqueOrThrow({
+        where: { id: applicationId },
+      });
     });
 
     this.eventEmitter.emit('mentorship.application.rejected', {
@@ -288,9 +320,25 @@ export class ApplicationsService {
       throw new BadRequestException('Application is not in pending status');
     }
 
-    const updated = await this.prisma.mentorshipApplication.update({
-      where: { id: applicationId },
-      data: { status: MentorshipApplicationStatus.WITHDRAWN },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const res = await tx.mentorshipApplication.updateMany({
+        where: {
+          id: applicationId,
+          menteeId,
+          status: MentorshipApplicationStatus.PENDING,
+        },
+        data: { status: MentorshipApplicationStatus.WITHDRAWN },
+      });
+
+      if (res.count !== 1) {
+        throw new ConflictException(
+          'Application is no longer in pending status',
+        );
+      }
+
+      return tx.mentorshipApplication.findUniqueOrThrow({
+        where: { id: applicationId },
+      });
     });
 
     this.eventEmitter.emit('mentorship.application.withdrawn', {

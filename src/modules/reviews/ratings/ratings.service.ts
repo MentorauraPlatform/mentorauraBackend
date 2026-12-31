@@ -30,38 +30,57 @@ export class RatingsService {
     const reviewCount = ratings.length;
     const avgRating =
       reviewCount > 0
-        ? (ratings.reduce((acc, r) => acc + r.rating, 0) / reviewCount).toFixed(1)
+        ? (ratings.reduce((acc, r) => acc + r.rating, 0) / reviewCount).toFixed(
+            1,
+          )
         : '0.0';
 
-    const breakdown: Record<string, number> = { '1': 0, '2': 0, '3': 0, '4': 0, '5': 0 };
+    const breakdown: Record<string, number> = {
+      '1': 0,
+      '2': 0,
+      '3': 0,
+      '4': 0,
+      '5': 0,
+    };
     for (const r of ratings) {
       breakdown[String(r.rating)] += 1;
     }
     return { avgRating, reviewCount, breakdown };
   }
 
-  async createReview(userId: string, mentorshipId: string, dto: CreateReviewDto) {
+  async createReview(
+    userId: string,
+    mentorshipId: string,
+    dto: CreateReviewDto,
+  ) {
     const mentorship = await this.prisma.mentorship.findUnique({
       where: { id: mentorshipId },
     });
     if (!mentorship) throw new NotFoundException('Mentorship not found');
     if (mentorship.menteeId !== userId) {
-      throw new ForbiddenException('Only the mentee of this mentorship can leave a review');
+      throw new ForbiddenException(
+        'Only the mentee of this mentorship can leave a review',
+      );
     }
     if (mentorship.status !== 'ACTIVE' && mentorship.status !== 'COMPLETED') {
-      throw new BadRequestException('You can only review an active or completed mentorship');
+      throw new BadRequestException(
+        'You can only review an active or completed mentorship',
+      );
     }
 
     const existing = await this.prisma.review.findFirst({
       where: { mentorshipId, reviewerId: userId },
     });
-    if (existing) throw new ConflictException('You have already reviewed this mentorship');
+    if (existing)
+      throw new ConflictException('You have already reviewed this mentorship');
 
-    // NEW: save the review and the mentor's cached rating together
+    // NEW: save the review and the mentor's cached rating together under a row lock
     let review;
     let stats;
     try {
       const result = await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM mentor_profiles WHERE id = ${mentorship.mentorId}::uuid FOR UPDATE`;
+
         const created = await tx.review.create({
           data: {
             mentorshipId,
@@ -84,8 +103,13 @@ export class RatingsService {
       review = result.created;
       stats = result.newStats;
     } catch (e) {
-      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
-        throw new ConflictException('You have already reviewed this mentorship');
+      if (
+        e instanceof Prisma.PrismaClientKnownRequestError &&
+        e.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          'You have already reviewed this mentorship',
+        );
       }
       throw e;
     }
@@ -134,7 +158,9 @@ export class RatingsService {
         take: limit,
         include: {
           reviewer: {
-            select: { menteeProfile: { select: { fullName: true, avatarUrl: true } } },
+            select: {
+              menteeProfile: { select: { fullName: true, avatarUrl: true } },
+            },
           },
         },
       }),
@@ -154,8 +180,19 @@ export class RatingsService {
   }
 
   async getMentorReviews(slugOrId: string, query: QueryReviewsDto) {
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        slugOrId,
+      );
     const mentor = await this.prisma.mentorProfile.findFirst({
-      where: { OR: [{ id: slugOrId }, { slug: slugOrId }] },
+      where: {
+        OR: isUuid
+          ? [{ id: slugOrId }, { slug: slugOrId }]
+          : [{ slug: slugOrId }],
+        isVerified: true,
+        onboardingStatus: 'COMPLETE',
+        user: { isActive: true },
+      },
       select: { id: true },
     });
     if (!mentor) throw new NotFoundException('Mentor not found');

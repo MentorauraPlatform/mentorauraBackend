@@ -50,15 +50,21 @@ export class MessagesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SendMessageDto,
   ) {
-    const { message, recipientId, recipientUser } = await this.messagesService.createMessage(
-      user.userId,
-      id,
-      dto.content,
-      dto.attachmentIds,
-    );
+    const { message, recipientId, recipientUser } =
+      await this.messagesService.createMessage(
+        user.userId,
+        id,
+        dto.content,
+        dto.attachmentIds,
+      );
 
     // Broadcast in real-time over WebSocket gateway and trigger alerts
-    await this.messagingGateway.broadcastNewMessage(id, message, recipientId, recipientUser);
+    await this.messagingGateway.broadcastNewMessage(
+      id,
+      message,
+      recipientId,
+      recipientUser,
+    );
 
     return { data: message };
   }
@@ -79,6 +85,9 @@ export class MessagesController {
       this.messagingGateway.broadcastMessagesRead(id, user.userId);
     }
 
-    return { data: { count } };
+    const unreadCount = await this.messagesService.getUnreadCount(user.userId);
+    this.messagingGateway.emitUnreadCountUpdated(user.userId, unreadCount);
+
+    return { data: { count, unreadCount } };
   }
 }

@@ -4,6 +4,7 @@ import {
   Patch,
   Post,
   Param,
+  ParseUUIDPipe,
   Body,
   UseGuards,
 } from '@nestjs/common';
@@ -35,7 +36,7 @@ export class LifecycleController {
   constructor(private readonly lifecycleService: LifecycleService) {}
 
   @Get('mentorships/mine')
-  @Roles(Role.MENTEE)
+  @Roles(Role.MENTEE, Role.MENTOR)
   @ApiOperation({ summary: 'List mentorships for current mentee' })
   @ApiBearerAuth('access-token')
   @ApiResponse({ status: 200, description: 'Mentorships retrieved' })
@@ -59,10 +60,9 @@ export class LifecycleController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   getMentorship(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
-    const role = user.role?.toLowerCase() === 'mentor' ? 'mentor' : 'mentee';
-    return this.lifecycleService.getMentorship(id, user.userId, role);
+    return this.lifecycleService.getMentorship(id, user.userId);
   }
 
   @Patch('mentorships/:id/activate')
@@ -73,11 +73,10 @@ export class LifecycleController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   activateMentorship(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() _dto?: ActivateMentorshipDto,
   ) {
-    const role = user.role?.toLowerCase() === 'mentor' ? 'mentor' : 'mentee';
-    return this.lifecycleService.activateMentorship(id, user.userId, role);
+    return this.lifecycleService.activateMentorship(id, user.userId);
   }
 
   @Patch('mentorships/:id/complete')
@@ -87,11 +86,10 @@ export class LifecycleController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   completeMentorship(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() _dto?: CompleteMentorshipDto,
   ) {
-    const role = user.role?.toLowerCase() === 'mentor' ? 'mentor' : 'mentee';
-    return this.lifecycleService.completeMentorship(id, user.userId, role);
+    return this.lifecycleService.completeMentorship(id, user.userId);
   }
 
   @Patch('mentorships/:id/cancel')
@@ -101,14 +99,13 @@ export class LifecycleController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   cancelMentorship(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto?: CancelMentorshipDto,
   ) {
-    const role = user.role?.toLowerCase() === 'mentor' ? 'mentor' : 'mentee';
     return this.lifecycleService.cancelMentorship(
       id,
       user.userId,
-      role,
+      undefined,
       dto?.reason,
     );
   }
@@ -121,7 +118,7 @@ export class LifecycleController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   pauseMentorship(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() _dto?: PauseMentorshipDto,
   ) {
     return this.lifecycleService.pauseMentorship(id, user.userId);
@@ -135,7 +132,7 @@ export class LifecycleController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   resumeMentorshipPost(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.lifecycleService.resumeMentorship(id, user.userId);
   }
@@ -148,7 +145,7 @@ export class LifecycleController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   resumeMentorshipPatch(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.lifecycleService.resumeMentorship(id, user.userId);
   }
@@ -161,13 +158,9 @@ export class LifecycleController {
   @ApiResponse({ status: 404, description: 'Mentorship not found' })
   updateMenteeGoals(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateMenteeGoalsDto,
   ) {
-    return this.lifecycleService.updateMenteeGoals(
-      id,
-      user.userId,
-      dto.goals,
-    );
+    return this.lifecycleService.updateMenteeGoals(id, user.userId, dto.goals);
   }
 }

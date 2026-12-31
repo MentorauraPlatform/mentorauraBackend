@@ -1,3 +1,10 @@
+jest.mock('@nestjs/schedule', () => ({
+  Cron: () => () => {},
+  CronExpression: {
+    EVERY_HOUR: '0 * * * *',
+  },
+}));
+
 import { Test, TestingModule } from '@nestjs/testing';
 import { LifecycleService } from './lifecycle.service';
 import { PrismaService } from '../../../common/prisma/prisma.service';
@@ -14,10 +21,23 @@ describe('LifecycleService', () => {
       findUnique: jest.fn(),
     },
     mentorship: {
+      findUnique: jest.fn(),
       findFirst: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
     },
+    mentorshipApplication: {
+      findMany: jest.fn(),
+      updateMany: jest.fn(),
+    },
+    notification: {
+      create: jest.fn(),
+    },
+    booking: {
+      updateMany: jest.fn(),
+    },
+    $transaction: jest.fn(),
   };
 
   const mockEventEmitter = {
@@ -42,47 +62,53 @@ describe('LifecycleService', () => {
 
   describe('getMentorship', () => {
     it('should resolve mentee ownership using menteeId', async () => {
-      mockPrisma.mentorship.findFirst.mockResolvedValue({
+      mockPrisma.mentorship.findUnique.mockResolvedValue({
         id: 'm-1',
         menteeId: 'user-mentee-1',
         mentorId: 'mentor-prof-1',
+        mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
         status: 'ACTIVE',
       });
 
-      const result = await service.getMentorship('m-1', 'user-mentee-1', 'mentee');
+      const result = await service.getMentorship(
+        'm-1',
+        'user-mentee-1',
+        'mentee',
+      );
 
-      expect(prisma.mentorship.findFirst).toHaveBeenCalledWith(
+      expect(prisma.mentorship.findUnique).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { id: 'm-1', menteeId: 'user-mentee-1' },
+          where: { id: 'm-1' },
         }),
       );
       expect(result.id).toBe('m-1');
     });
 
-    it('should resolve mentor ownership by looking up mentorProfileId', async () => {
-      mockPrisma.mentorProfile.findUnique.mockResolvedValue({ id: 'mentor-prof-1' });
-      mockPrisma.mentorship.findFirst.mockResolvedValue({
+    it('should resolve mentor ownership by mentor.userId', async () => {
+      mockPrisma.mentorship.findUnique.mockResolvedValue({
         id: 'm-1',
+        menteeId: 'user-mentee-1',
         mentorId: 'mentor-prof-1',
+        mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
         status: 'ACTIVE',
       });
 
-      const result = await service.getMentorship('m-1', 'user-mentor-1', 'mentor');
+      const result = await service.getMentorship(
+        'm-1',
+        'user-mentor-1',
+        'mentor',
+      );
 
-      expect(prisma.mentorProfile.findUnique).toHaveBeenCalledWith({
-        where: { userId: 'user-mentor-1' },
-        select: { id: true },
-      });
-      expect(prisma.mentorship.findFirst).toHaveBeenCalledWith(
+      expect(prisma.mentorship.findUnique).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { id: 'm-1', mentorId: 'mentor-prof-1' },
+          where: { id: 'm-1' },
         }),
       );
       expect(result.id).toBe('m-1');
     });
 
     it('should throw NotFoundException if mentorship does not exist', async () => {
-      mockPrisma.mentorship.findFirst.mockResolvedValue(null);
+      mockPrisma.mentorship.findUnique.mockResolvedValue(null);
 
       await expect(
         service.getMentorship('m-99', 'user-mentee-1', 'mentee'),
@@ -93,9 +119,10 @@ describe('LifecycleService', () => {
   describe('State Machine Transitions', () => {
     describe('activateMentorship (INTRO -> ACTIVE)', () => {
       it('should activate INTRO mentorship successfully', async () => {
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
           menteeId: 'user-mentee-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'INTRO',
         });
         mockPrisma.mentorship.update.mockResolvedValue({
@@ -103,7 +130,11 @@ describe('LifecycleService', () => {
           status: 'ACTIVE',
         });
 
-        const result = await service.activateMentorship('m-1', 'user-mentee-1', 'mentee');
+        const result = await service.activateMentorship(
+          'm-1',
+          'user-mentee-1',
+          'mentee',
+        );
 
         expect(result.data.status).toBe('ACTIVE');
         expect(eventEmitter.emit).toHaveBeenCalledWith(
@@ -113,9 +144,10 @@ describe('LifecycleService', () => {
       });
 
       it('should throw BadRequestException if status is not INTRO', async () => {
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
           menteeId: 'user-mentee-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'ACTIVE',
         });
 
@@ -127,10 +159,11 @@ describe('LifecycleService', () => {
 
     describe('pauseMentorship (ACTIVE -> PAUSED)', () => {
       it('should pause ACTIVE mentorship', async () => {
-        mockPrisma.mentorProfile.findUnique.mockResolvedValue({ id: 'mentor-prof-1' });
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
+          menteeId: 'user-mentee-1',
           mentorId: 'mentor-prof-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'ACTIVE',
         });
         mockPrisma.mentorship.update.mockResolvedValue({
@@ -148,10 +181,11 @@ describe('LifecycleService', () => {
       });
 
       it('should throw BadRequestException if trying to pause non-ACTIVE mentorship', async () => {
-        mockPrisma.mentorProfile.findUnique.mockResolvedValue({ id: 'mentor-prof-1' });
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
+          menteeId: 'user-mentee-1',
           mentorId: 'mentor-prof-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'INTRO',
         });
 
@@ -163,10 +197,11 @@ describe('LifecycleService', () => {
 
     describe('resumeMentorship (PAUSED -> ACTIVE)', () => {
       it('should resume PAUSED mentorship', async () => {
-        mockPrisma.mentorProfile.findUnique.mockResolvedValue({ id: 'mentor-prof-1' });
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
+          menteeId: 'user-mentee-1',
           mentorId: 'mentor-prof-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'PAUSED',
         });
         mockPrisma.mentorship.update.mockResolvedValue({
@@ -184,10 +219,11 @@ describe('LifecycleService', () => {
       });
 
       it('should throw BadRequestException if trying to resume non-PAUSED mentorship', async () => {
-        mockPrisma.mentorProfile.findUnique.mockResolvedValue({ id: 'mentor-prof-1' });
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
+          menteeId: 'user-mentee-1',
           mentorId: 'mentor-prof-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'ACTIVE',
         });
 
@@ -199,9 +235,10 @@ describe('LifecycleService', () => {
 
     describe('completeMentorship (ACTIVE -> COMPLETED)', () => {
       it('should complete ACTIVE mentorship', async () => {
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
           menteeId: 'user-mentee-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'ACTIVE',
         });
         mockPrisma.mentorship.update.mockResolvedValue({
@@ -209,7 +246,11 @@ describe('LifecycleService', () => {
           status: 'COMPLETED',
         });
 
-        const result = await service.completeMentorship('m-1', 'user-mentee-1', 'mentee');
+        const result = await service.completeMentorship(
+          'm-1',
+          'user-mentee-1',
+          'mentee',
+        );
 
         expect(result.data.status).toBe('COMPLETED');
         expect(eventEmitter.emit).toHaveBeenCalledWith(
@@ -219,9 +260,10 @@ describe('LifecycleService', () => {
       });
 
       it('should reject completing mentorship from PAUSED state', async () => {
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
           menteeId: 'user-mentee-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'PAUSED',
         });
 
@@ -233,16 +275,29 @@ describe('LifecycleService', () => {
 
     describe('cancelMentorship (INTRO/ACTIVE/PAUSED -> CANCELLED)', () => {
       it('should cancel mentorship and record cancellation reason', async () => {
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
           menteeId: 'user-mentee-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'ACTIVE',
         });
-        mockPrisma.mentorship.update.mockResolvedValue({
-          id: 'm-1',
-          status: 'CANCELLED',
-          cancellationReason: 'Schedule conflict',
-        });
+        const txMock = {
+          mentorship: {
+            update: jest.fn().mockResolvedValue({
+              id: 'm-1',
+              menteeId: 'user-mentee-1',
+              mentorId: 'mentor-prof-1',
+              status: 'CANCELLED',
+              cancellationReason: 'Schedule conflict',
+            }),
+          },
+          booking: {
+            updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+          },
+        };
+        mockPrisma.$transaction.mockImplementation(async (cb: any) =>
+          cb(txMock),
+        );
 
         const result = await service.cancelMentorship(
           'm-1',
@@ -252,7 +307,7 @@ describe('LifecycleService', () => {
         );
 
         expect(result.data.status).toBe('CANCELLED');
-        expect(prisma.mentorship.update).toHaveBeenCalledWith(
+        expect(txMock.mentorship.update).toHaveBeenCalledWith(
           expect.objectContaining({
             data: expect.objectContaining({
               status: 'CANCELLED',
@@ -260,6 +315,7 @@ describe('LifecycleService', () => {
             }),
           }),
         );
+        expect(txMock.booking.updateMany).toHaveBeenCalled();
         expect(eventEmitter.emit).toHaveBeenCalledWith(
           'mentorship.cancelled',
           expect.objectContaining({
@@ -270,15 +326,99 @@ describe('LifecycleService', () => {
       });
 
       it('should reject cancelling COMPLETED mentorship', async () => {
-        mockPrisma.mentorship.findFirst.mockResolvedValue({
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
           id: 'm-1',
           menteeId: 'user-mentee-1',
+          mentor: { id: 'mentor-prof-1', userId: 'user-mentor-1' },
           status: 'COMPLETED',
         });
 
         await expect(
-          service.cancelMentorship('m-1', 'user-mentee-1', 'mentee', 'Too late'),
+          service.cancelMentorship(
+            'm-1',
+            'user-mentee-1',
+            'mentee',
+            'Too late',
+          ),
         ).rejects.toThrow(BadRequestException);
+      });
+    });
+
+    describe('expireStaleMentorshipsAndApplications (Cron)', () => {
+      it('withdraws stale PENDING applications (>14d) with notification and cancels unpaid INTRO mentorships (>30d)', async () => {
+        mockPrisma.mentorshipApplication.findMany.mockResolvedValue([
+          {
+            id: 'app-stale-1',
+            menteeId: 'mentee-1',
+            mentorId: 'mentor-1',
+            mentor: { fullName: 'Dr. Jane' },
+            plan: { title: 'Career Growth' },
+          },
+        ]);
+        mockPrisma.mentorshipApplication.updateMany.mockResolvedValue({
+          count: 1,
+        });
+        mockPrisma.notification.create.mockResolvedValue({ id: 'notif-1' });
+
+        mockPrisma.mentorship.findMany.mockResolvedValue([
+          {
+            id: 'mentorship-stale-1',
+            menteeId: 'mentee-2',
+            mentorId: 'mentor-2',
+          },
+        ]);
+
+        const txMock = {
+          mentorship: {
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+          },
+          booking: {
+            updateMany: jest.fn().mockResolvedValue({ count: 2 }),
+          },
+        };
+        mockPrisma.$transaction.mockImplementation(async (cb: any) =>
+          cb(txMock),
+        );
+
+        const result = await service.expireStaleMentorshipsAndApplications();
+
+        expect(result).toEqual({
+          expiredApplications: 1,
+          expiredMentorships: 1,
+        });
+        expect(
+          mockPrisma.mentorshipApplication.updateMany,
+        ).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { id: 'app-stale-1', status: 'PENDING' },
+            data: { status: 'WITHDRAWN' },
+          }),
+        );
+        expect(mockPrisma.notification.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({
+              userId: 'mentee-1',
+              title: 'Mentorship Application Expired',
+            }),
+          }),
+        );
+        expect(txMock.mentorship.updateMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({
+              status: 'CANCELLED',
+              cancellationReason:
+                'Automatically expired after 30 days without payment',
+            }),
+          }),
+        );
+        expect(txMock.booking.updateMany).toHaveBeenCalled();
+        expect(eventEmitter.emit).toHaveBeenCalledWith(
+          'mentorship.cancelled',
+          expect.objectContaining({
+            mentorshipId: 'mentorship-stale-1',
+            cancelledBy: 'system',
+          }),
+        );
       });
     });
   });

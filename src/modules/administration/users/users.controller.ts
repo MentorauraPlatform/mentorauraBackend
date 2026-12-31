@@ -4,16 +4,27 @@ import {
   Post,
   Patch,
   Param,
+  ParseUUIDPipe,
   Query,
   Body,
   UseGuards,
   Req,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
+import {
+  ApiTags,
+  ApiOperation,
+  ApiResponse,
+  ApiBearerAuth,
+} from '@nestjs/swagger';
+import type { Request } from 'express';
 import { JwtAuthGuard } from '../../identity/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles, Role } from '../../../common/decorators/roles.decorator';
-import { AdminUsersService, type InviteAdminDto } from './users.service';
+import {
+  AdminUsersService,
+  InviteAdminDto,
+  ToggleUserActiveDto,
+} from './users.service';
 
 interface AuthenticatedRequest extends Request {
   user: {
@@ -45,13 +56,16 @@ export class AdminUsersController {
 
   @Post('invite')
   @Roles(Role.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Invite/provision a new admin user (Super Admin only)' })
+  @ApiOperation({
+    summary: 'Invite/provision a new admin user (Super Admin only)',
+  })
   @ApiResponse({ status: 201, description: 'Admin user provisioned' })
   async inviteAdmin(
     @Req() req: AuthenticatedRequest,
     @Body() dto: InviteAdminDto,
   ) {
-    return this.adminUsersService.inviteAdmin(req.user.userId, dto);
+    const ip = req.ip || (req.headers['x-forwarded-for'] as string | undefined);
+    return this.adminUsersService.inviteAdmin(req.user.userId, dto, ip);
   }
 
   @Patch(':id/active')
@@ -59,9 +73,15 @@ export class AdminUsersController {
   @ApiResponse({ status: 200, description: 'User active status updated' })
   async toggleActive(
     @Req() req: AuthenticatedRequest,
-    @Param('id') id: string,
-    @Body('isActive') isActive: boolean,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ToggleUserActiveDto,
   ) {
-    return this.adminUsersService.toggleUserActive(req.user.userId, id, Boolean(isActive));
+    const ip = req.ip || (req.headers['x-forwarded-for'] as string | undefined);
+    return this.adminUsersService.toggleUserActive(
+      req.user.userId,
+      id,
+      dto.isActive,
+      ip,
+    );
   }
 }

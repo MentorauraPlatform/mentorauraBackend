@@ -3,19 +3,26 @@ import {
   Get,
   Patch,
   Param,
+  ParseUUIDPipe,
   Query,
   Body,
   UseGuards,
   Req,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
+import {
+  ApiTags,
+  ApiOperation,
+  ApiResponse,
+  ApiBearerAuth,
+} from '@nestjs/swagger';
+import type { Request } from 'express';
 import { JwtAuthGuard } from '../../identity/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles, Role } from '../../../common/decorators/roles.decorator';
 import {
   AdminMentorsService,
   type QueryMentorApplicationsDto,
-  type RejectMentorDto,
+  RejectMentorDto,
 } from './mentors.service';
 
 interface AuthenticatedRequest extends Request {
@@ -24,7 +31,6 @@ interface AuthenticatedRequest extends Request {
     email: string;
     role: string;
   };
-  ip?: string;
 }
 
 @ApiTags('Admin - Mentor Vetting')
@@ -45,14 +51,19 @@ export class AdminMentorsController {
   @Get(':id')
   @ApiOperation({ summary: 'Get single mentor application onboarding detail' })
   @ApiResponse({ status: 200, description: 'Mentor application details' })
-  async getApplicationDetail(@Param('id') id: string) {
+  async getApplicationDetail(@Param('id', ParseUUIDPipe) id: string) {
     return this.adminMentorsService.getMentorApplicationDetail(id);
   }
 
   @Patch(':id/approve')
-  @ApiOperation({ summary: 'Approve mentor application & publish to marketplace' })
+  @ApiOperation({
+    summary: 'Approve mentor application & publish to marketplace',
+  })
   @ApiResponse({ status: 200, description: 'Mentor application approved' })
-  async approveApplication(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+  async approveApplication(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     return this.adminMentorsService.approveMentorApplication(
       req.user.userId,
       id,
@@ -65,7 +76,7 @@ export class AdminMentorsController {
   @ApiResponse({ status: 200, description: 'Mentor application rejected' })
   async rejectApplication(
     @Req() req: AuthenticatedRequest,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: RejectMentorDto,
   ) {
     return this.adminMentorsService.rejectMentorApplication(

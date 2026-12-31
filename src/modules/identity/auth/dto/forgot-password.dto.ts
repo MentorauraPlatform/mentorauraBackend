@@ -62,7 +62,7 @@ export class ResetPasswordWithOtpDto {
   @IsString()
   @IsNotEmpty({ message: 'New password is required' })
   @MinLength(8, { message: 'Password must be at least 8 characters long' })
-  @MaxLength(100, { message: 'Password must not exceed 100 characters' })
+  @MaxLength(72, { message: 'Password must not exceed 72 characters' })
   @Matches(/((?=.*\d)|(?=.*\W+))(?![.\n])(?=.*[A-Z])(?=.*[a-z]).*$/, {
     message:
       'Password must contain at least 1 uppercase letter, 1 lowercase letter, and 1 number or special character',

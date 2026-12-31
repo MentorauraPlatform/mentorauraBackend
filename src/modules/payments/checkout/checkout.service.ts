@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -8,7 +9,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { PrismaService } from '../../../common/prisma/prisma.service';
-import { LifecycleService } from '../../mentorship/lifecycle/lifecycle.service';
+import { CalculationService } from '../../commission/calculation/calculation.service';
 import { ZopayAdapter } from '../providers/adapters/zopay.adapter';
 import {
   InitiatePaymentDto,
@@ -23,13 +24,13 @@ export class CheckoutService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly zopayAdapter: ZopayAdapter,
-    private readonly lifecycleService: LifecycleService,
+    private readonly calculationService: CalculationService,
     private readonly configService: ConfigService,
     private readonly eventEmitter: EventEmitter2,
   ) {
-    this.frontendUrl = (
-      this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3000'
-    ).replace(/\/$/, '');
+    const rawFrontendUrl =
+      this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3000';
+    this.frontendUrl = rawFrontendUrl.split(',')[0].trim().replace(/\/$/, '');
   }
 
   /**
@@ -43,154 +44,275 @@ export class CheckoutService {
     if (cleaned.startsWith('237') && cleaned.length === 12) {
       return `+${cleaned}`;
     }
-    if (cleaned.length === 9 && (cleaned.startsWith('6') || cleaned.startsWith('2'))) {
+    if (
+      cleaned.length === 9 &&
+      (cleaned.startsWith('6') || cleaned.startsWith('2'))
+    ) {
       return `+237${cleaned}`;
     }
     return `+${cleaned}`;
   }
 
   /**
-   * Format payment object safely converting BigInt to Number
+   * Validate phone number format before creating any payment record
    */
-  private formatPayment(payment: any) {
-    return {
-      ...payment,
-      amount: typeof payment.amount === 'bigint' ? Number(payment.amount) : payment.amount,
-    };
+  private validateMobileMoneyPhone(phone?: string): string {
+    if (!phone || !phone.trim()) {
+      throw new BadRequestException(
+        'Phone number is required for Mobile Money payments.',
+      );
+    }
+
+    const normalized = this.normalizePhoneNumber(phone.trim());
+    if (!/^\+\d{9,15}$/.test(normalized)) {
+      throw new BadRequestException(
+        'Please provide a valid mobile money phone number (e.g., +2376XXXXXXXX or 6XXXXXXXX).',
+      );
+    }
+
+    return normalized;
+  }
+
+  /**
+   * Atomically settle a payment, snapshot commission, activate mentorship, and emit events once.
+   */
+  private async settlePaymentAtomically(params: {
+    paymentId: string;
+    mentorshipId: string;
+    mentorId: string;
+    menteeId: string;
+    userId: string;
+    amount: bigint;
+    currency: string;
+    provider: string;
+    providerReference?: string | null;
+  }): Promise<{ settled: boolean; activated: boolean }> {
+    const split = await this.calculationService.calculateSplit(
+      params.amount,
+      params.mentorId,
+      params.currency,
+    );
+
+    const { settled, activated } = await this.prisma.$transaction(
+      async (tx) => {
+        const paymentUpdate = await tx.payment.updateMany({
+          where: {
+            id: params.paymentId,
+            status: { notIn: ['SUCCESS', 'REFUNDED'] },
+          },
+          data: {
+            status: 'SUCCESS',
+            ...(params.providerReference
+              ? { providerReference: params.providerReference }
+              : {}),
+            commissionRate: split.commissionRate,
+            commissionAmount: split.platformFee,
+          },
+        });
+
+        if (paymentUpdate.count === 0) {
+          return { settled: false, activated: false };
+        }
+
+        const mentorshipUpdate = await tx.mentorship.updateMany({
+          where: {
+            id: params.mentorshipId,
+            status: 'INTRO',
+          },
+          data: {
+            status: 'ACTIVE',
+            startedAt: new Date(),
+          },
+        });
+
+        return {
+          settled: true,
+          activated: mentorshipUpdate.count > 0,
+        };
+      },
+    );
+
+    if (settled) {
+      if (activated) {
+        this.eventEmitter.emit('mentorship.activated', {
+          mentorshipId: params.mentorshipId,
+          menteeId: params.menteeId,
+          mentorId: params.mentorId,
+        });
+      }
+
+      this.eventEmitter.emit('mentorship.payment.succeeded', {
+        paymentId: params.paymentId,
+        mentorshipId: params.mentorshipId,
+        userId: params.userId,
+        amount: Number(params.amount),
+        currency: params.currency,
+        commissionRate: split.commissionRate,
+        commissionAmount: Number(split.platformFee),
+        provider: params.provider,
+        providerReference: params.providerReference ?? undefined,
+      });
+    }
+
+    return { settled, activated };
   }
 
   /**
    * Initiate payment for an accepted mentorship in INTRO status
    */
   async initiatePayment(userId: string, dto: InitiatePaymentDto) {
-    // 1. Retrieve mentorship and verify ownership
-    const mentorship = await this.prisma.mentorship.findUnique({
-      where: { id: dto.mentorshipId },
-      include: {
-        plan: true,
-        mentor: true,
-        mentee: {
-          select: {
-            id: true,
-            email: true,
-            menteeProfile: {
-              select: {
-                fullName: true,
-                avatarUrl: true,
-              },
-            },
-          },
-        },
-      },
-    });
-
-    if (!mentorship) {
-      throw new NotFoundException(`Mentorship ${dto.mentorshipId} not found`);
-    }
-
-    if (mentorship.menteeId !== userId) {
-      throw new ForbiddenException(
-        'You can only initiate payment for your own mentorships.',
-      );
-    }
-
-    // 2. Verify mentorship.status === 'INTRO'
-    if (mentorship.status !== 'INTRO') {
+    // 1. Validate provider and phone number BEFORE touching/creating any Payment record
+    if (
+      dto.provider !== PaymentMethodProvider.MTN_MOMO &&
+      dto.provider !== PaymentMethodProvider.ORANGE_MONEY
+    ) {
       throw new BadRequestException(
-        `Cannot initiate payment for mentorship with status '${mentorship.status}'. Only INTRO mentorships can be activated.`,
+        'Only MTN Mobile Money and Orange Money payments are supported at this time.',
       );
     }
 
-    if (!mentorship.plan) {
-      throw new BadRequestException('Associated mentorship plan was not found.');
-    }
+    const normalizedPhone = this.validateMobileMoneyPhone(dto.phoneNumber);
 
-    // 3. Extract price and currency
-    const priceAmount = Number(mentorship.plan.priceAmount);
-    if (isNaN(priceAmount) || priceAmount <= 0) {
-      throw new BadRequestException('Mentorship plan price is invalid.');
-    }
-    const currency = mentorship.plan.currency || 'XAF';
+    // 2. Lock mentorship row and verify ownership, status, and absence of duplicate payments atomically
+    const { mentorship, payment, priceAmount, currency } =
+      await this.prisma.$transaction(async (tx) => {
+        // Lock the mentorship row to prevent concurrent duplicate payment creation
+        await tx.$queryRaw`SELECT id FROM mentorships WHERE id = ${dto.mentorshipId}::uuid FOR UPDATE`;
 
-    // 4. Create initial PENDING payment record
-    const payment = await this.prisma.payment.create({
-      data: {
-        mentorshipId: mentorship.id,
-        userId,
-        amount: BigInt(Math.round(priceAmount)),
-        currency,
-        provider: dto.provider,
-        status: 'PENDING',
-      },
-    });
+        const foundMentorship = await tx.mentorship.findUnique({
+          where: { id: dto.mentorshipId },
+          include: {
+            plan: true,
+            mentor: true,
+          },
+        });
+
+        if (!foundMentorship) {
+          throw new NotFoundException(
+            `Mentorship ${dto.mentorshipId} not found`,
+          );
+        }
+
+        if (foundMentorship.menteeId !== userId) {
+          throw new ForbiddenException(
+            'You can only initiate payment for your own mentorships.',
+          );
+        }
+
+        if (foundMentorship.status !== 'INTRO') {
+          throw new BadRequestException(
+            `Cannot initiate payment for mentorship with status '${foundMentorship.status}'. Only INTRO mentorships can be activated.`,
+          );
+        }
+
+        if (!foundMentorship.plan) {
+          throw new BadRequestException(
+            'Associated mentorship plan was not found.',
+          );
+        }
+
+        // Prevent double charges: reject if already paid or payment currently in progress
+        const existingSuccess = await tx.payment.findFirst({
+          where: {
+            mentorshipId: foundMentorship.id,
+            status: 'SUCCESS',
+          },
+          select: { id: true },
+        });
+        if (existingSuccess) {
+          throw new ConflictException(
+            'This mentorship has already been paid for.',
+          );
+        }
+
+        const activePending = await tx.payment.findFirst({
+          where: {
+            mentorshipId: foundMentorship.id,
+            status: { in: ['PENDING', 'PROCESSING'] },
+          },
+          select: { id: true, status: true },
+        });
+        if (activePending) {
+          throw new ConflictException(
+            `A payment (${activePending.id}) is already in progress for this mentorship. Please complete or check its status before trying again.`,
+          );
+        }
+
+        const amountNum = Number(foundMentorship.plan.priceAmount);
+        if (isNaN(amountNum) || amountNum <= 0) {
+          throw new BadRequestException('Mentorship plan price is invalid.');
+        }
+
+        const planCurrency = foundMentorship.plan.currency || 'XAF';
+
+        const createdPayment = await tx.payment.create({
+          data: {
+            mentorshipId: foundMentorship.id,
+            userId,
+            amount: BigInt(Math.round(amountNum)),
+            currency: planCurrency,
+            provider: dto.provider,
+            status: 'PENDING',
+          },
+        });
+
+        return {
+          mentorship: foundMentorship,
+          payment: createdPayment,
+          priceAmount: amountNum,
+          currency: planCurrency,
+        };
+      });
 
     this.logger.log(
       `Initiating payment ${payment.id} for mentorship ${mentorship.id} (${priceAmount} ${currency}) via ${dto.provider}`,
     );
 
     try {
-      // 5. Delegate transaction to ZoPay adapter
-      if (
-        dto.provider === PaymentMethodProvider.MTN_MOMO ||
-        dto.provider === PaymentMethodProvider.ORANGE_MONEY
-      ) {
-        if (!dto.phoneNumber) {
-          throw new BadRequestException(
-            'Phone number is required for Mobile Money payments.',
-          );
-        }
+      const gateway =
+        dto.provider === PaymentMethodProvider.MTN_MOMO
+          ? 'MTN_MOMO'
+          : 'ORANGE_MONEY';
 
-        const normalizedPhone = this.normalizePhoneNumber(dto.phoneNumber);
-        const gateway =
-          dto.provider === PaymentMethodProvider.MTN_MOMO
-            ? 'MTN_MOMO'
-            : 'ORANGE_MONEY';
+      // Step 1: Create Quote
+      const quote = await this.zopayAdapter.createCollectionQuote({
+        gateway,
+        transaction_type: 'COLLECTION',
+        amount: priceAmount.toString(),
+        currency,
+        payer: {
+          msisdn: normalizedPhone,
+        },
+      });
 
-        // Step 1: Create Quote
-        const quote = await this.zopayAdapter.createCollectionQuote({
-          gateway,
-          transaction_type: 'COLLECTION',
-          amount: priceAmount.toString(),
+      // Step 2: Execute Collection
+      const collect = await this.zopayAdapter.executeCollection({
+        quote_id: quote.quote_id,
+        idempotency_key: payment.id,
+      });
+
+      if (collect.status === 'SUCCESS') {
+        await this.settlePaymentAtomically({
+          paymentId: payment.id,
+          mentorshipId: mentorship.id,
+          mentorId: mentorship.mentorId,
+          menteeId: mentorship.menteeId,
+          userId,
+          amount: payment.amount,
           currency,
-          payer: {
-            msisdn: normalizedPhone,
-          },
+          provider: dto.provider,
+          providerReference: collect.transaction_id,
         });
-
-        // Step 2: Execute Collection
-        const collect = await this.zopayAdapter.executeCollection({
-          quote_id: quote.quote_id,
-          idempotency_key: payment.id,
-        });
-
-        // Update payment with provider reference
-        const updatedPayment = await this.prisma.payment.update({
-          where: { id: payment.id },
-          data: {
-            providerReference: collect.transaction_id,
-            status: collect.status === 'SUCCESS' ? 'SUCCESS' : 'PENDING',
-          },
-        });
-
-        // If instantly succeeded (e.g. simulation), activate mentorship immediately
-        if (collect.status === 'SUCCESS') {
-          await this.lifecycleService.activateMentorship(
-            mentorship.id,
-            mentorship.menteeId,
-            'mentee',
-            true,
-          );
-        }
 
         return {
-          paymentId: updatedPayment.id,
-          status: updatedPayment.status,
+          paymentId: payment.id,
+          status: 'SUCCESS',
           provider: dto.provider,
           providerReference: collect.transaction_id,
           instructions:
             gateway === 'MTN_MOMO'
-              ? `A prompt has been sent to ${normalizedPhone}. Please check your phone and enter your MTN MoMo PIN to approve.`
-              : `A prompt has been sent to ${normalizedPhone}. Please check your phone and enter your Orange Money PIN to approve.`,
+              ? `Payment via MTN MoMo (${normalizedPhone}) completed successfully.`
+              : `Payment via Orange Money (${normalizedPhone}) completed successfully.`,
           quote: {
             totalAmount: quote.total_amount,
             fees: quote.fees,
@@ -199,38 +321,11 @@ export class CheckoutService {
         };
       }
 
-      /*
-      // Hosted Card / Multi-gateway Checkout flow (Commented out for now - using Mobile Money via ZoPay)
-      const returnUrl =
-        dto.returnUrl ||
-        `${this.frontendUrl}/mentee/dashboard/mentorships/${mentorship.id}/checkout`;
-
-      const menteeName = mentorship.mentee.menteeProfile?.fullName || 'Mentee';
-      const mentorName = mentorship.mentor.fullName || 'Mentor';
-
-      const session = await this.zopayAdapter.createHostedCheckoutSession({
-        amount: priceAmount.toString(),
-        currency,
-        description: `Mentorship: ${mentorship.plan.title} with ${mentorName}`,
-        gateways: ['MTN_MOMO', 'ORANGE_MONEY'],
-        successUrl: `${returnUrl}?paymentId=${payment.id}&status=success`,
-        cancelUrl: `${returnUrl}?paymentId=${payment.id}&status=cancel`,
-        metadata: {
-          mentorshipId: mentorship.id,
-          paymentId: payment.id,
-          menteeId: userId,
-        },
-        customer: {
-          name: menteeName,
-          email: mentorship.mentee.email,
-          phone: dto.phoneNumber ? this.normalizePhoneNumber(dto.phoneNumber) : undefined,
-        },
-      });
-
       const updatedPayment = await this.prisma.payment.update({
         where: { id: payment.id },
         data: {
-          providerReference: session.checkoutSession.id,
+          providerReference: collect.transaction_id,
+          status: 'PROCESSING',
         },
       });
 
@@ -238,21 +333,29 @@ export class CheckoutService {
         paymentId: updatedPayment.id,
         status: updatedPayment.status,
         provider: dto.provider,
-        providerReference: session.checkoutSession.id,
-        checkoutUrl: session.checkoutSession.checkoutUrl,
-        instructions: 'Please complete your payment on the secure ZoPay payment portal.',
+        providerReference: collect.transaction_id,
+        instructions:
+          gateway === 'MTN_MOMO'
+            ? `A prompt has been sent to ${normalizedPhone}. Please check your phone and enter your MTN MoMo PIN to approve.`
+            : `A prompt has been sent to ${normalizedPhone}. Please check your phone and enter your Orange Money PIN to approve.`,
+        quote: {
+          totalAmount: quote.total_amount,
+          fees: quote.fees,
+          expiresAt: quote.expires_at,
+        },
       };
-      */
-
-      throw new BadRequestException(
-        'Only MTN Mobile Money and Orange Money payments are supported at this time.',
-      );
     } catch (err: unknown) {
       const error = err as Error;
-      this.logger.error(`Payment initiation failed: ${error.message}`, error.stack);
-      // Mark payment as FAILED
-      await this.prisma.payment.update({
-        where: { id: payment.id },
+      this.logger.error(
+        `Payment initiation failed: ${error.message}`,
+        error.stack,
+      );
+      // Mark payment as FAILED (only if still PENDING/PROCESSING)
+      await this.prisma.payment.updateMany({
+        where: {
+          id: payment.id,
+          status: { in: ['PENDING', 'PROCESSING'] },
+        },
         data: { status: 'FAILED' },
       });
       throw new BadRequestException(
@@ -262,7 +365,7 @@ export class CheckoutService {
   }
 
   /**
-   * Get payment status and poll ZoPay if still pending
+   * Get payment status and poll ZoPay if still pending/processing
    */
   async getPaymentStatus(paymentId: string, userId: string) {
     const payment = await this.prisma.payment.findUnique({
@@ -286,8 +389,12 @@ export class CheckoutService {
       );
     }
 
-    // If already marked SUCCESS or FAILED in database
-    if (payment.status === 'SUCCESS' || payment.status === 'FAILED') {
+    // If already in a terminal state in database
+    if (
+      payment.status === 'SUCCESS' ||
+      payment.status === 'FAILED' ||
+      payment.status === 'REFUNDED'
+    ) {
       return {
         paymentId: payment.id,
         status: payment.status,
@@ -301,7 +408,7 @@ export class CheckoutService {
       };
     }
 
-    // If PENDING and has a providerReference, check with ZoPay gateway
+    // If PENDING/PROCESSING and has a providerReference, check with ZoPay gateway
     if (payment.providerReference) {
       try {
         const result = await this.zopayAdapter.getTransactionStatus(
@@ -309,35 +416,30 @@ export class CheckoutService {
         );
 
         if (result?.transaction?.status === 'SUCCESS') {
-          // Update DB record
-          await this.prisma.payment.update({
-            where: { id: payment.id },
-            data: { status: 'SUCCESS' },
-          });
-
-          // If mentorship is still INTRO, activate it!
-          if (payment.mentorship.status === 'INTRO') {
-            await this.lifecycleService.activateMentorship(
-              payment.mentorshipId,
-              payment.userId,
-              'mentee',
-              true,
-            );
-          }
-
-          this.eventEmitter.emit('mentorship.payment.succeeded', {
+          await this.settlePaymentAtomically({
             paymentId: payment.id,
             mentorshipId: payment.mentorshipId,
+            mentorId: payment.mentorship.mentorId,
+            menteeId: payment.mentorship.menteeId,
             userId: payment.userId,
+            amount: payment.amount,
+            currency: payment.currency,
+            provider: payment.provider,
+            providerReference: payment.providerReference,
+          });
+
+          const refreshed = await this.prisma.payment.findUnique({
+            where: { id: payment.id },
+            include: { mentorship: { select: { status: true } } },
           });
 
           return {
             paymentId: payment.id,
-            status: 'SUCCESS',
+            status: refreshed?.status ?? 'SUCCESS',
             provider: payment.provider,
             providerReference: payment.providerReference,
             mentorshipId: payment.mentorshipId,
-            mentorshipStatus: 'ACTIVE',
+            mentorshipStatus: refreshed?.mentorship?.status ?? 'ACTIVE',
             amount: Number(payment.amount),
             currency: payment.currency,
             createdAt: payment.createdAt,
@@ -346,18 +448,27 @@ export class CheckoutService {
           result?.transaction?.status === 'FAILED' ||
           result?.transaction?.status === 'CANCELLED'
         ) {
-          await this.prisma.payment.update({
-            where: { id: payment.id },
+          await this.prisma.payment.updateMany({
+            where: {
+              id: payment.id,
+              status: { in: ['PENDING', 'PROCESSING'] },
+            },
             data: { status: 'FAILED' },
+          });
+
+          const refreshed = await this.prisma.payment.findUnique({
+            where: { id: payment.id },
+            include: { mentorship: { select: { status: true } } },
           });
 
           return {
             paymentId: payment.id,
-            status: 'FAILED',
+            status: refreshed?.status ?? 'FAILED',
             provider: payment.provider,
             providerReference: payment.providerReference,
             mentorshipId: payment.mentorshipId,
-            mentorshipStatus: payment.mentorship.status,
+            mentorshipStatus:
+              refreshed?.mentorship?.status ?? payment.mentorship.status,
             amount: Number(payment.amount),
             currency: payment.currency,
             createdAt: payment.createdAt,

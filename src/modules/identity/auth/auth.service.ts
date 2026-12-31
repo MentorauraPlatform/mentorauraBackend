@@ -3,21 +3,36 @@ import {
   ConflictException,
   UnauthorizedException,
   NotFoundException,
+  Logger,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcryptjs';
+import * as crypto from 'crypto';
 import { PrismaService } from '../../../common/prisma/prisma.service';
+import { MailService } from '../../../common/services/mail.service';
 import { RegisterDto, UserRole } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { AcceptAdminInviteDto } from './dto/accept-admin-invite.dto';
+import { ChangePasswordDto } from './dto/change-password.dto';
+import { invalidateAuthUserCache } from './strategies/jwt.strategy';
 
-import * as crypto from 'crypto';
-import { MailService } from '../../../common/services/mail.service';
+// Pre-computed bcrypt hash (cost 12) used to equalize response timing when user email does not exist
+const DUMMY_BCRYPT_HASH =
+  '$2a$12$C6UzMDM.H6dfI/f/IKcEeO5J8eM3fS6V8M1j7sJ2kK8L2mN9pQ1rS';
+
+const GENERIC_OTP_SENT_MESSAGE =
+  'If an account with that email exists, a 6-digit verification code has been sent.';
+const GENERIC_VERIFICATION_SENT_MESSAGE =
+  'If an account with that email exists and requires verification, a verification link has been sent.';
+const GENERIC_OTP_INVALID_MESSAGE = 'Invalid or expired verification code.';
+const MAX_OTP_ATTEMPTS = 5;
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
@@ -25,12 +40,45 @@ export class AuthService {
     private readonly mailService: MailService,
   ) {}
 
+  private getAccessSecret(): string {
+    const secret = this.configService.get<string>('jwt.secret');
+    if (!secret) {
+      throw new Error('JWT_SECRET is not configured');
+    }
+    return secret;
+  }
+
+  private getRefreshSecret(): string {
+    const secret = this.configService.get<string>('jwt.refreshSecret');
+    if (!secret) {
+      throw new Error('JWT_REFRESH_SECRET is not configured');
+    }
+    return secret;
+  }
+
+  private timingSafeHexEqual(a: string, b: string): boolean {
+    if (!a || !b || a.length !== b.length) {
+      return false;
+    }
+    try {
+      const bufA = Buffer.from(a, 'hex');
+      const bufB = Buffer.from(b, 'hex');
+      if (bufA.length !== bufB.length || bufA.length === 0) {
+        return false;
+      }
+      return crypto.timingSafeEqual(bufA, bufB);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Register a new user and create an initial profile (Mentee/Mentor) with email verification
    */
   async register(dto: RegisterDto) {
+    const normalizedEmail = dto.email.trim().toLowerCase();
     const existingUser = await this.prisma.user.findUnique({
-      where: { email: dto.email.toLowerCase() },
+      where: { email: normalizedEmail },
     });
 
     if (existingUser) {
@@ -52,7 +100,7 @@ export class AuthService {
     const user = await this.prisma.$transaction(async (tx) => {
       const newUser = await tx.user.create({
         data: {
-          email: dto.email.toLowerCase(),
+          email: normalizedEmail,
           passwordHash,
           isMentor,
           role: isMentor ? 'MENTOR' : 'MENTEE',
@@ -84,7 +132,6 @@ export class AuthService {
       return newUser;
     });
 
-    // Send verification email via Gmail SMTP
     await this.mailService.sendVerificationEmail(
       user.email,
       dto.fullName,
@@ -141,31 +188,23 @@ export class AuthService {
   }
 
   /**
-   * Resend email verification link
+   * Resend email verification link (uniform response prevents email enumeration)
    */
   async resendVerificationEmail(email: string) {
-    if (!email) {
-      throw new UnauthorizedException('Email address is required');
+    if (!email || typeof email !== 'string') {
+      return { message: GENERIC_VERIFICATION_SENT_MESSAGE };
     }
 
     const user = await this.prisma.user.findUnique({
-      where: { email: email.toLowerCase() },
+      where: { email: email.trim().toLowerCase() },
       include: {
         menteeProfile: { select: { fullName: true } },
         mentorProfile: { select: { fullName: true } },
       },
     });
 
-    if (!user) {
-      // Return success message for privacy so user existence is not leaked
-      return {
-        message:
-          'If an account with that email exists, a verification link has been sent.',
-      };
-    }
-
-    if (user.isEmailVerified) {
-      return { message: 'This email address is already verified.' };
+    if (!user || user.deletedAt || !user.isActive || user.isEmailVerified) {
+      return { message: GENERIC_VERIFICATION_SENT_MESSAGE };
     }
 
     const rawVerificationToken = crypto.randomBytes(32).toString('hex');
@@ -192,9 +231,7 @@ export class AuthService {
       rawVerificationToken,
     );
 
-    return {
-      message: 'A new verification email has been sent successfully.',
-    };
+    return { message: GENERIC_VERIFICATION_SENT_MESSAGE };
   }
 
   /**
@@ -202,14 +239,25 @@ export class AuthService {
    */
   async login(dto: LoginDto) {
     const user = await this.prisma.user.findUnique({
-      where: { email: dto.email.toLowerCase() },
+      where: { email: dto.email.trim().toLowerCase() },
       include: {
         menteeProfile: { select: { fullName: true, avatarUrl: true } },
         mentorProfile: { select: { fullName: true } },
       },
     });
 
-    if (!user || !user.isActive) {
+    if (!user) {
+      // Constant-time mitigation against timing-based email enumeration
+      await bcrypt.compare(dto.password, DUMMY_BCRYPT_HASH);
+      throw new UnauthorizedException('Invalid email or password');
+    }
+
+    const isPasswordValid = await bcrypt.compare(
+      dto.password,
+      user.passwordHash,
+    );
+
+    if (!isPasswordValid || !user.isActive || user.deletedAt) {
       throw new UnauthorizedException('Invalid email or password');
     }
 
@@ -219,18 +267,15 @@ export class AuthService {
       );
     }
 
-    const isPasswordValid = await bcrypt.compare(
-      dto.password,
-      user.passwordHash,
-    );
-
-    if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid email or password');
-    }
-
     const isUserMentor = Boolean(user.isMentor);
     const effectiveRole = this.getEffectiveRole(user);
-    const tokens = await this.generateTokens(user.id, user.email, isUserMentor, effectiveRole);
+    const tokens = await this.generateTokens(
+      user.id,
+      user.email,
+      isUserMentor,
+      effectiveRole,
+      user.tokenVersion,
+    );
 
     return {
       message: 'Login successful',
@@ -255,22 +300,30 @@ export class AuthService {
       throw new UnauthorizedException('Refresh token is required');
     }
     try {
-      const refreshSecret =
-        this.configService.get<string>('jwt.refreshSecret') ??
-        'super-refresh-secret-key';
+      const refreshSecret = this.getRefreshSecret();
 
       const payload = await this.jwtService.verifyAsync<{
         sub: string;
         email: string;
         isMentor: boolean;
+        tokenVersion?: number;
       }>(dto.refreshToken, { secret: refreshSecret });
+
+      if (typeof payload.tokenVersion !== 'number') {
+        throw new UnauthorizedException('Invalid or expired refresh token');
+      }
 
       const user = await this.prisma.user.findUnique({
         where: { id: payload.sub },
       });
 
-      if (!user || !user.isActive) {
-        throw new UnauthorizedException('User account inactive or not found');
+      if (
+        !user ||
+        !user.isActive ||
+        user.deletedAt ||
+        user.tokenVersion !== payload.tokenVersion
+      ) {
+        throw new UnauthorizedException('Invalid or expired refresh token');
       }
 
       const isUserMentor = Boolean(user.isMentor);
@@ -280,6 +333,7 @@ export class AuthService {
         user.email,
         isUserMentor,
         effectiveRole,
+        user.tokenVersion,
       );
 
       return {
@@ -289,6 +343,78 @@ export class AuthService {
     } catch {
       throw new UnauthorizedException('Invalid or expired refresh token');
     }
+  }
+
+  /**
+   * Logout current session by incrementing tokenVersion and evicting auth cache
+   */
+  async logout(userId: string) {
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { tokenVersion: { increment: 1 } },
+    });
+    invalidateAuthUserCache(userId);
+    return { message: 'Logged out successfully' };
+  }
+
+  /**
+   * Logout from all sessions by incrementing tokenVersion and evicting auth cache
+   */
+  async logoutAll(userId: string) {
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { tokenVersion: { increment: 1 } },
+    });
+    invalidateAuthUserCache(userId);
+    return { message: 'Logged out from all sessions successfully' };
+  }
+
+  /**
+   * Change password for an authenticated user and revoke existing sessions
+   */
+  async changePassword(userId: string, dto: ChangePasswordDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+    });
+
+    if (!user || !user.isActive || user.deletedAt) {
+      throw new UnauthorizedException('User account not found or inactive');
+    }
+
+    const isCurrentValid = await bcrypt.compare(
+      dto.currentPassword,
+      user.passwordHash,
+    );
+    if (!isCurrentValid) {
+      throw new UnauthorizedException('Current password is incorrect');
+    }
+
+    const newPasswordHash = await bcrypt.hash(dto.newPassword, 12);
+
+    const updated = await this.prisma.user.update({
+      where: { id: user.id },
+      data: {
+        passwordHash: newPasswordHash,
+        tokenVersion: { increment: 1 },
+      },
+    });
+
+    invalidateAuthUserCache(user.id);
+
+    const isUserMentor = Boolean(updated.isMentor);
+    const effectiveRole = this.getEffectiveRole(updated);
+    const tokens = await this.generateTokens(
+      updated.id,
+      updated.email,
+      isUserMentor,
+      effectiveRole,
+      updated.tokenVersion,
+    );
+
+    return {
+      message: 'Password changed successfully',
+      tokens,
+    };
   }
 
   /**
@@ -364,7 +490,10 @@ export class AuthService {
       throw new UnauthorizedException('Invitation token is required');
     }
 
-    const hashedToken = crypto.createHash('sha256').update(dto.token).digest('hex');
+    const hashedToken = crypto
+      .createHash('sha256')
+      .update(dto.token)
+      .digest('hex');
 
     const user = await this.prisma.user.findFirst({
       where: {
@@ -390,8 +519,11 @@ export class AuthService {
         isEmailVerified: true,
         invitationToken: null,
         invitationExpires: null,
+        tokenVersion: { increment: 1 },
       },
     });
+
+    invalidateAuthUserCache(updated.id);
 
     if (dto.fullName) {
       await this.prisma.menteeProfile.upsert({
@@ -402,7 +534,13 @@ export class AuthService {
     }
 
     const effectiveRole = this.getEffectiveRole(updated);
-    const tokens = await this.generateTokens(updated.id, updated.email, false, effectiveRole);
+    const tokens = await this.generateTokens(
+      updated.id,
+      updated.email,
+      false,
+      effectiveRole,
+      updated.tokenVersion,
+    );
 
     return {
       message: 'Administrative account activated successfully',
@@ -410,21 +548,19 @@ export class AuthService {
         id: updated.id,
         email: updated.email,
         role: effectiveRole,
-        fullName: dto.fullName || user.menteeProfile?.fullName || 'Administrator',
+        fullName:
+          dto.fullName || user.menteeProfile?.fullName || 'Administrator',
       },
       tokens,
     };
   }
 
   /**
-   * Request 6-digit OTP for password reset
+   * Request 6-digit OTP for password reset (uniform response prevents email enumeration)
    */
   async requestPasswordResetOtp(email: string) {
     if (!email || typeof email !== 'string') {
-      return {
-        message:
-          'If an account with that email exists, a 6-digit verification code has been sent.',
-      };
+      return { message: GENERIC_OTP_SENT_MESSAGE };
     }
 
     const cleanEmail = email.trim().toLowerCase();
@@ -436,11 +572,8 @@ export class AuthService {
       },
     });
 
-    if (!user || !user.isActive) {
-      return {
-        message:
-          'If an account with that email exists, a 6-digit verification code has been sent.',
-      };
+    if (!user || !user.isActive || user.deletedAt) {
+      return { message: GENERIC_OTP_SENT_MESSAGE };
     }
 
     const rawOtp = crypto.randomInt(100000, 1000000).toString();
@@ -466,53 +599,49 @@ export class AuthService {
         rawOtp,
       );
     } catch (error) {
-      console.error('Failed to dispatch password reset email:', error);
+      this.logger.error('Failed to dispatch password reset email', error);
     }
 
-    return {
-      message:
-        'A 6-digit verification code has been sent to your email address.',
-    };
+    return { message: GENERIC_OTP_SENT_MESSAGE };
   }
 
   /**
-   * Verify 6-digit OTP code validity
+   * Verify 6-digit OTP code validity (timing-safe + uniform errors + atomic attempt counter)
    */
   async verifyPasswordResetOtp(email: string, otp: string) {
     const user = await this.prisma.user.findUnique({
-      where: { email: email.toLowerCase() },
+      where: { email: email.trim().toLowerCase() },
     });
 
-    if (!user) {
-      throw new UnauthorizedException('Invalid email or verification code');
-    }
-
-    if (user.passwordResetOtpAttempts >= 5) {
-      throw new UnauthorizedException(
-        'Maximum verification attempts exceeded. Please request a new code.',
-      );
-    }
-
     if (
+      !user ||
+      !user.isActive ||
+      user.deletedAt ||
+      user.passwordResetOtpAttempts >= MAX_OTP_ATTEMPTS ||
       !user.passwordResetOtpHash ||
       !user.passwordResetOtpExpires ||
       user.passwordResetOtpExpires < new Date()
     ) {
-      throw new UnauthorizedException(
-        'Verification code has expired. Please request a new code.',
-      );
+      throw new UnauthorizedException(GENERIC_OTP_INVALID_MESSAGE);
     }
 
     const computedHash = crypto.createHash('sha256').update(otp).digest('hex');
+    const isMatch = this.timingSafeHexEqual(
+      computedHash,
+      user.passwordResetOtpHash,
+    );
 
-    if (computedHash !== user.passwordResetOtpHash) {
-      await this.prisma.user.update({
-        where: { id: user.id },
+    if (!isMatch) {
+      await this.prisma.user.updateMany({
+        where: {
+          id: user.id,
+          passwordResetOtpAttempts: { lt: MAX_OTP_ATTEMPTS },
+        },
         data: {
           passwordResetOtpAttempts: { increment: 1 },
         },
       });
-      throw new UnauthorizedException('Invalid 6-digit verification code');
+      throw new UnauthorizedException(GENERIC_OTP_INVALID_MESSAGE);
     }
 
     return {
@@ -526,52 +655,63 @@ export class AuthService {
    */
   async resetPasswordWithOtp(email: string, otp: string, newPassword: string) {
     const user = await this.prisma.user.findUnique({
-      where: { email: email.toLowerCase() },
+      where: { email: email.trim().toLowerCase() },
     });
 
-    if (!user) {
-      throw new UnauthorizedException('Invalid email or verification code');
-    }
-
-    if (user.passwordResetOtpAttempts >= 5) {
-      throw new UnauthorizedException(
-        'Maximum verification attempts exceeded. Please request a new code.',
-      );
-    }
-
     if (
+      !user ||
+      !user.isActive ||
+      user.deletedAt ||
+      user.passwordResetOtpAttempts >= MAX_OTP_ATTEMPTS ||
       !user.passwordResetOtpHash ||
       !user.passwordResetOtpExpires ||
       user.passwordResetOtpExpires < new Date()
     ) {
-      throw new UnauthorizedException(
-        'Verification code has expired. Please request a new code.',
-      );
+      throw new UnauthorizedException(GENERIC_OTP_INVALID_MESSAGE);
     }
 
     const computedHash = crypto.createHash('sha256').update(otp).digest('hex');
+    const isMatch = this.timingSafeHexEqual(
+      computedHash,
+      user.passwordResetOtpHash,
+    );
 
-    if (computedHash !== user.passwordResetOtpHash) {
-      await this.prisma.user.update({
-        where: { id: user.id },
+    if (!isMatch) {
+      await this.prisma.user.updateMany({
+        where: {
+          id: user.id,
+          passwordResetOtpAttempts: { lt: MAX_OTP_ATTEMPTS },
+        },
         data: {
           passwordResetOtpAttempts: { increment: 1 },
         },
       });
-      throw new UnauthorizedException('Invalid 6-digit verification code');
+      throw new UnauthorizedException(GENERIC_OTP_INVALID_MESSAGE);
     }
 
     const newPasswordHash = await bcrypt.hash(newPassword, 12);
 
-    await this.prisma.user.update({
-      where: { id: user.id },
+    const updateRes = await this.prisma.user.updateMany({
+      where: {
+        id: user.id,
+        passwordResetOtpHash: user.passwordResetOtpHash,
+        passwordResetOtpAttempts: { lt: MAX_OTP_ATTEMPTS },
+        passwordResetOtpExpires: { gt: new Date() },
+      },
       data: {
         passwordHash: newPasswordHash,
         passwordResetOtpHash: null,
         passwordResetOtpExpires: null,
         passwordResetOtpAttempts: 0,
+        tokenVersion: { increment: 1 },
       },
     });
+
+    if (updateRes.count !== 1) {
+      throw new UnauthorizedException(GENERIC_OTP_INVALID_MESSAGE);
+    }
+
+    invalidateAuthUserCache(user.id);
 
     return {
       message:
@@ -579,7 +719,10 @@ export class AuthService {
     };
   }
 
-  getEffectiveRole(user: { role?: string | null; isMentor?: boolean | null }): string {
+  getEffectiveRole(user: {
+    role?: string | null;
+    isMentor?: boolean | null;
+  }): string {
     const r = (user.role || '').toUpperCase();
     if (r === 'SUPER_ADMIN') {
       return 'super_admin';
@@ -597,19 +740,17 @@ export class AuthService {
     userId: string,
     email: string,
     isMentor: boolean,
-    userRole?: string,
+    userRole: string | undefined,
+    tokenVersion: number,
   ) {
     const role = userRole || (isMentor ? 'mentor' : 'mentee');
-    const payload = { sub: userId, email, isMentor, role };
+    const payload = { sub: userId, email, isMentor, role, tokenVersion };
 
-    const accessSecret =
-      this.configService.get<string>('jwt.secret') ?? 'super-secret-key';
+    const accessSecret = this.getAccessSecret();
     const accessExpiresIn =
       this.configService.get<string>('jwt.expiresIn') ?? '15m';
 
-    const refreshSecret =
-      this.configService.get<string>('jwt.refreshSecret') ??
-      'super-refresh-secret-key';
+    const refreshSecret = this.getRefreshSecret();
     const refreshExpiresIn =
       this.configService.get<string>('jwt.refreshExpiresIn') ?? '7d';
 

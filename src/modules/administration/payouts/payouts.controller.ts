@@ -10,41 +10,89 @@ import {
   Req,
   ParseUUIDPipe,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { PayoutStatus } from '@prisma/client';
+import {
+  IsArray,
+  IsBoolean,
+  IsEnum,
+  IsInt,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Min,
+  MinLength,
+} from 'class-validator';
 import { JwtAuthGuard } from '../../identity/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles, Role } from '../../../common/decorators/roles.decorator';
-import { IsArray, IsNumber, IsOptional, IsString, Min } from 'class-validator';
-import { AdminPayoutsService } from './payouts.service';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import type { CurrentUserPayload } from '../../../common/decorators/current-user.decorator';
+import {
+  AdminPayoutsService,
+  ALLOWED_PAYOUT_PROVIDERS,
+} from './payouts.service';
 
 class RejectPayoutBodyDto {
   @IsString()
   rejectionReason!: string;
 }
 
+class ApprovePayoutBodyDto {
+  @IsOptional()
+  @IsString()
+  transactionRef?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  manualSettlement?: boolean;
+
+  @IsOptional()
+  @IsString()
+  notes?: string;
+}
+
 class BatchApproveBodyDto {
   @IsArray()
-  @IsString({ each: true })
+  @IsUUID(undefined, { each: true })
   payoutIds!: string[];
+
+  @IsOptional()
+  @IsString()
+  transactionRef?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  manualSettlement?: boolean;
+
+  @IsOptional()
+  @IsString()
+  notes?: string;
 }
 
 export class RequestPayoutBodyDto {
-  @IsNumber()
-  @Min(1)
+  @IsInt({ message: 'Payout amount must be a whole integer' })
+  @Min(100, { message: 'Payout amount must be at least 100' })
   amount!: number;
 
-  @IsString()
+  @IsEnum(ALLOWED_PAYOUT_PROVIDERS, {
+    message: `Provider must be one of: ${ALLOWED_PAYOUT_PROVIDERS.join(', ')}`,
+  })
   provider!: string;
 
   @IsString()
+  @MinLength(8, {
+    message: 'Account or mobile money number must be at least 8 characters',
+  })
   accountNumber!: string;
 
   @IsOptional()
   @IsString()
   accountName?: string;
+
+  @IsOptional()
+  @IsString()
+  currency?: string;
 }
 
 @ApiTags('Admin - Payout Management')
@@ -79,10 +127,15 @@ export class AdminPayoutsController {
   async approvePayout(
     @CurrentUser() admin: CurrentUserPayload,
     @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ApprovePayoutBodyDto,
     @Req() req: any,
   ) {
     const ip = req.ip || req.headers['x-forwarded-for'];
-    return this.payoutsService.approvePayout(admin.userId, id, ip);
+    return this.payoutsService.approvePayout(admin.userId, id, ip, {
+      transactionRef: dto?.transactionRef,
+      manualSettlement: dto?.manualSettlement,
+      notes: dto?.notes,
+    });
   }
 
   @Patch(':id/reject')
@@ -112,14 +165,26 @@ export class AdminPayoutsController {
     @Req() req: any,
   ) {
     const ip = req.ip || req.headers['x-forwarded-for'];
-    return this.payoutsService.batchApprove(admin.userId, dto.payoutIds, ip);
+    return this.payoutsService.batchApprove(admin.userId, dto.payoutIds, ip, {
+      transactionRef: dto.transactionRef,
+      manualSettlement: dto.manualSettlement,
+      notes: dto.notes,
+    });
   }
 
   @Get('balance')
   @Roles(Role.MENTOR)
-  @ApiOperation({ summary: 'Get current mentor available balance and payout limits' })
-  async getBalance(@CurrentUser() user: CurrentUserPayload) {
-    const data = await this.payoutsService.getMentorBalance(user.userId);
+  @ApiOperation({
+    summary: 'Get current mentor available balance and payout limits',
+  })
+  async getBalance(
+    @CurrentUser() user: CurrentUserPayload,
+    @Query('currency') currency?: string,
+  ) {
+    const data = await this.payoutsService.getMentorBalance(
+      user.userId,
+      currency,
+    );
     return { data };
   }
 

@@ -13,6 +13,7 @@ describe('RatingsService', () => {
   let service: RatingsService;
 
   const mockTx = {
+    $queryRaw: jest.fn(),
     review: {
       create: jest.fn(),
       findMany: jest.fn(),
@@ -35,7 +36,9 @@ describe('RatingsService', () => {
       findFirst: jest.fn(),
       findUnique: jest.fn(),
     },
-    $transaction: jest.fn((cb: (tx: typeof mockTx) => Promise<unknown>) => cb(mockTx)),
+    $transaction: jest.fn((cb: (tx: typeof mockTx) => Promise<unknown>) =>
+      cb(mockTx),
+    ),
   };
 
   const mockEventEmitter = {
@@ -135,13 +138,16 @@ describe('RatingsService', () => {
         where: { id: 'mentor-1' },
         data: { ratingAvg: 4.5, reviewCount: 2 },
       });
-      expect(mockEventEmitter.emit).toHaveBeenCalledWith('mentorship.reviewed', {
-        reviewId: 'rev-1',
-        mentorshipId: 'm-1',
-        mentorId: 'mentor-1',
-        menteeId: 'user-1',
-        rating: 5,
-      });
+      expect(mockEventEmitter.emit).toHaveBeenCalledWith(
+        'mentorship.reviewed',
+        {
+          reviewId: 'rev-1',
+          mentorshipId: 'm-1',
+          mentorId: 'mentor-1',
+          menteeId: 'user-1',
+          rating: 5,
+        },
+      );
       expect(result.data).toEqual(createdReview);
       expect(result.mentorStats).toEqual({
         avgRating: '4.5',
@@ -168,7 +174,9 @@ describe('RatingsService', () => {
     it('throws NotFoundException when mentor is not found', async () => {
       mockPrisma.mentorProfile.findFirst.mockResolvedValue(null);
 
-      await expect(service.getMentorReviews('unknown', {})).rejects.toThrow(NotFoundException);
+      await expect(service.getMentorReviews('unknown', {})).rejects.toThrow(
+        NotFoundException,
+      );
     });
 
     it('returns paginated reviews with breakdown', async () => {
@@ -186,7 +194,10 @@ describe('RatingsService', () => {
         ])
         .mockResolvedValueOnce([{ rating: 5 }]);
 
-      const result = await service.getMentorReviews('mentor-1', { page: 1, limit: 10 });
+      const result = await service.getMentorReviews('mentor-1', {
+        page: 1,
+        limit: 10,
+      });
 
       expect(result.data.items).toHaveLength(1);
       expect(result.data.items[0].reviewerName).toBe('Alice');
@@ -199,7 +210,9 @@ describe('RatingsService', () => {
     it('throws NotFoundException when mentor profile is missing', async () => {
       mockPrisma.mentorProfile.findUnique.mockResolvedValue(null);
 
-      await expect(service.getMyReceivedReviews('user-1', {})).rejects.toThrow(NotFoundException);
+      await expect(service.getMyReceivedReviews('user-1', {})).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 });

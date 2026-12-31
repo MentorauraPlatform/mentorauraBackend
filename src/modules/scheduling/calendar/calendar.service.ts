@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomBytes } from 'crypto';
 
 export interface CreateMeetingParams {
   summary: string;
@@ -62,7 +63,9 @@ export class CalendarService {
 
     if (!response.ok) {
       const errorText = await response.text();
-      this.logger.error(`Failed to refresh Google access token: ${response.status} ${errorText}`);
+      this.logger.error(
+        `Failed to refresh Google access token: ${response.status} ${errorText}`,
+      );
       throw new Error(`Google OAuth token refresh failed: ${response.status}`);
     }
 
@@ -77,15 +80,17 @@ export class CalendarService {
   }
 
   /**
-   * Creates a Google Calendar event with a Google Meet conference link,
-   * adding mentor and mentee as attendees, with public visibility.
+   * Creates a private Google Calendar event with a Google Meet conference link,
+   * adding mentor and mentee as attendees.
    */
   async createMeeting(params: CreateMeetingParams): Promise<MeetingResult> {
     try {
       const accessToken = await this.getAccessToken();
 
       const startTime = new Date(params.startTime);
-      const endTime = new Date(startTime.getTime() + params.durationMinutes * 60 * 1000);
+      const endTime = new Date(
+        startTime.getTime() + params.durationMinutes * 60 * 1000,
+      );
 
       const attendees: { email: string; displayName?: string }[] = [];
       if (params.mentorEmail && params.mentorEmail.includes('@')) {
@@ -115,15 +120,15 @@ export class CalendarService {
         attendees,
         conferenceData: {
           createRequest: {
-            requestId: `mentoraura-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
+            requestId: `mentoraura-${Date.now()}-${randomBytes(8).toString('hex')}`,
             conferenceSolutionKey: {
               type: 'hangoutsMeet',
             },
           },
         },
-        visibility: 'public',
-        guestsCanInviteOthers: true,
-        guestsCanSeeOtherGuests: true,
+        visibility: 'private',
+        guestsCanInviteOthers: false,
+        guestsCanSeeOtherGuests: false,
       };
 
       const eventRes = await fetch(
@@ -140,8 +145,12 @@ export class CalendarService {
 
       if (!eventRes.ok) {
         const errText = await eventRes.text();
-        this.logger.error(`Google Calendar create event failed: ${eventRes.status} ${errText}`);
-        throw new Error(`Google Calendar API returned status ${eventRes.status}`);
+        this.logger.error(
+          `Google Calendar create event failed: ${eventRes.status} ${errText}`,
+        );
+        throw new Error(
+          `Google Calendar API returned status ${eventRes.status}`,
+        );
       }
 
       const eventData = await eventRes.json();
@@ -150,11 +159,14 @@ export class CalendarService {
       const meetLink =
         eventData.hangoutLink ||
         eventData.conferenceData?.entryPoints?.find(
-          (p: { entryPointType?: string; uri?: string }) => p.entryPointType === 'video',
+          (p: { entryPointType?: string; uri?: string }) =>
+            p.entryPointType === 'video',
         )?.uri;
 
       if (meetLink) {
-        this.logger.log(`Created Google Meet event ${eventData.id} with link: ${meetLink}`);
+        this.logger.log(
+          `Created Google Meet event ${eventData.id} with link: ${meetLink}`,
+        );
         return {
           meetingLink: meetLink,
           calendarEventId: eventData.id,
@@ -162,16 +174,57 @@ export class CalendarService {
         };
       }
 
-      this.logger.warn('Google Calendar event created, but no hangoutLink returned; using fallback.');
+      this.logger.warn(
+        'Google Calendar event created, but no hangoutLink returned; using fallback.',
+      );
     } catch (err: unknown) {
       const error = err as Error;
-      this.logger.error(`Error generating Google Meet link: ${error.message}`, error.stack);
+      this.logger.error(
+        `Error generating Google Meet link: ${error.message}`,
+        error.stack,
+      );
     }
 
-    // Safe fallback if Google Meet link could not be obtained
-    const fallbackMeetingLink = `https://meet.jit.si/mentoraura-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+    // Cryptographically random fallback Jitsi room if Google Meet could not be obtained
+    const fallbackMeetingLink = `https://meet.jit.si/mentoraura-${randomBytes(16).toString('hex')}`;
     return {
       meetingLink: fallbackMeetingLink,
     };
+  }
+
+  /**
+   * Deletes an existing Google Calendar event when a booking is cancelled or rescheduled.
+   */
+  async deleteMeeting(eventId: string): Promise<void> {
+    if (!eventId) {
+      return;
+    }
+
+    try {
+      const accessToken = await this.getAccessToken();
+      const res = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        },
+      );
+
+      if (!res.ok && res.status !== 404 && res.status !== 410) {
+        const errText = await res.text();
+        this.logger.warn(
+          `Google Calendar delete event ${eventId} returned ${res.status}: ${errText}`,
+        );
+      } else {
+        this.logger.log(`Deleted Google Calendar event ${eventId}`);
+      }
+    } catch (err: unknown) {
+      const error = err as Error;
+      this.logger.warn(
+        `Failed to delete Google Calendar event ${eventId}: ${error.message}`,
+      );
+    }
   }
 }

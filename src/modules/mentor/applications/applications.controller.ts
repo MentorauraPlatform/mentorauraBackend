@@ -6,6 +6,7 @@ import {
   Delete,
   Body,
   Param,
+  ParseUUIDPipe,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -95,7 +96,7 @@ export class ApplicationsController {
   @ApiResponse({ status: 404, description: 'Profile or skill not found' })
   updateSkill(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('skillId') skillId: string,
+    @Param('skillId', ParseUUIDPipe) skillId: string,
     @Body() dto: UpdateSkillDto,
   ) {
     return this.applicationsService.updateSkill(user.userId, skillId, dto);
@@ -108,7 +109,7 @@ export class ApplicationsController {
   @ApiResponse({ status: 404, description: 'Profile or skill not found' })
   removeSkill(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('skillId') skillId: string,
+    @Param('skillId', ParseUUIDPipe) skillId: string,
   ) {
     return this.applicationsService.removeSkill(user.userId, skillId);
   }

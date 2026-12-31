@@ -33,6 +33,25 @@ export class RecordsService {
 
     if (!payment) return null;
 
+    if (
+      payment.commissionAmount !== null &&
+      payment.commissionAmount !== undefined &&
+      payment.commissionRate !== null &&
+      payment.commissionRate !== undefined
+    ) {
+      const platformFee = payment.commissionAmount;
+      const netMentorEarnings =
+        payment.amount > platformFee ? payment.amount - platformFee : BigInt(0);
+      return {
+        paymentId: payment.id,
+        grossAmount: payment.amount,
+        platformFee,
+        netMentorEarnings,
+        rateApplied: payment.commissionRate,
+        currency: payment.currency,
+      };
+    }
+
     const split = await this.calculationService.calculateSplit(
       payment.amount,
       payment.mentorship.mentorId,
@@ -62,20 +81,39 @@ export class RecordsService {
 
     const successfulPayments = await this.prisma.payment.findMany({
       where,
-      select: { amount: true, currency: true, mentorship: { select: { mentorId: true } } },
+      select: {
+        amount: true,
+        currency: true,
+        commissionAmount: true,
+        commissionRate: true,
+      },
     });
 
     let totalGmv = BigInt(0);
     let totalPlatformRevenue = BigInt(0);
     let totalMentorVolume = BigInt(0);
 
-    const sampleSplit = await this.calculationService.calculateSplit(BigInt(10000));
-    const rateBasisPoints = BigInt(Math.round(sampleSplit.commissionRate * 100));
+    const sampleSplit = await this.calculationService.calculateSplit(
+      BigInt(10000),
+    );
+    const defaultRateBasisPoints = BigInt(
+      Math.round(sampleSplit.commissionRate * 100),
+    );
 
     for (const p of successfulPayments) {
       totalGmv += p.amount;
-      const platformFee = (p.amount * rateBasisPoints) / BigInt(10000);
-      const netMentorAmount = p.amount > platformFee ? p.amount - platformFee : BigInt(0);
+      let platformFee: bigint;
+      if (p.commissionAmount !== null && p.commissionAmount !== undefined) {
+        platformFee = p.commissionAmount;
+      } else {
+        const bps =
+          p.commissionRate !== null && p.commissionRate !== undefined
+            ? BigInt(Math.round(p.commissionRate * 100))
+            : defaultRateBasisPoints;
+        platformFee = (p.amount * bps + BigInt(5000)) / BigInt(10000);
+      }
+      const netMentorAmount =
+        p.amount > platformFee ? p.amount - platformFee : BigInt(0);
       totalPlatformRevenue += platformFee;
       totalMentorVolume += netMentorAmount;
     }

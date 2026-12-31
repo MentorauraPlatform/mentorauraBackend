@@ -6,6 +6,7 @@ import {
   Query,
   UseGuards,
   ParseIntPipe,
+  ParseUUIDPipe,
   DefaultValuePipe,
   ParseBoolPipe,
 } from '@nestjs/common';
@@ -38,7 +39,8 @@ export class InAppController {
     @CurrentUser() user: CurrentUserPayload,
     @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
     @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number,
-    @Query('unreadOnly', new DefaultValuePipe(false), ParseBoolPipe) unreadOnly: boolean,
+    @Query('unreadOnly', new DefaultValuePipe(false), ParseBoolPipe)
+    unreadOnly: boolean,
   ) {
     return this.inAppService.findAll(user.userId, page, limit, unreadOnly);
   }
@@ -56,7 +58,7 @@ export class InAppController {
   @ApiResponse({ status: 200, description: 'Notification marked as read' })
   async markAsRead(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     const updated = await this.inAppService.markAsRead(user.userId, id);
     return { data: updated };

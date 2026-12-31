@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../identity/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
@@ -17,9 +17,17 @@ export class BalanceController {
 
   @Get('balance')
   @Roles(Role.MENTOR)
-  @ApiOperation({ summary: 'Get current mentor available balance and payout limits' })
-  async getBalance(@CurrentUser() user: CurrentUserPayload) {
-    const data = await this.payoutsService.getMentorBalance(user.userId);
+  @ApiOperation({
+    summary: 'Get current mentor available balance and payout limits',
+  })
+  async getBalance(
+    @CurrentUser() user: CurrentUserPayload,
+    @Query('currency') currency?: string,
+  ) {
+    const data = await this.payoutsService.getMentorBalance(
+      user.userId,
+      currency,
+    );
     return { data };
   }
 

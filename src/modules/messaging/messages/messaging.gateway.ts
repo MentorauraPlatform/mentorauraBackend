@@ -24,11 +24,51 @@ interface SocketUser {
   isMentor?: boolean;
 }
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_MESSAGE_CONTENT_LENGTH = 5000;
+const MAX_ATTACHMENTS_PER_MESSAGE = 10;
+const MAX_MARK_READ_IDS = 100;
+const RATE_LIMIT_WINDOW_MS = 10 * 1000;
+const RATE_LIMIT_MAX_MESSAGES = 30;
+const OFFLINE_EMAIL_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_OFFLINE_EMAIL_CACHE_SIZE = 5000;
+
+function getAllowedWsOrigins(): string[] {
+  return process.env.FRONTEND_URL
+    ? process.env.FRONTEND_URL.split(',').map((url) =>
+        url.trim().replace(/\/$/, ''),
+      )
+    : [
+        'http://localhost:3000',
+        'http://localhost:3001',
+        'https://mentoraura-frontend.vercel.app',
+      ];
+}
+
+function validateWsOrigin(
+  origin: string | undefined,
+  callback: (err: Error | null, allow?: boolean) => void,
+) {
+  if (!origin) return callback(null, true);
+  const normalized = origin.replace(/\/$/, '');
+  const allowedOrigins = getAllowedWsOrigins();
+  if (
+    allowedOrigins.includes(normalized) ||
+    normalized.endsWith('.vercel.app') ||
+    (process.env.NODE_ENV !== 'production' &&
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized))
+  ) {
+    return callback(null, true);
+  }
+  return callback(new Error(`Origin ${origin} not allowed by CORS`), false);
+}
+
 @Injectable()
 @WebSocketGateway({
   namespace: '/messaging',
   cors: {
-    origin: '*',
+    origin: validateWsOrigin,
     credentials: true,
   },
 })
@@ -47,6 +87,9 @@ export class MessagingGateway
   // Debounce map for offline emails: key `${recipientId}:${conversationId}` -> timestamp
   private readonly lastOfflineEmailSent = new Map<string, number>();
 
+  // Per-user message rate limiter: userId -> recent send timestamps
+  private readonly userMessageTimestamps = new Map<string, number[]>();
+
   constructor(
     private readonly configService: ConfigService,
     private readonly jwtService: JwtService,
@@ -56,12 +99,11 @@ export class MessagingGateway
   ) {}
 
   afterInit() {
-    this.logger.log('Messaging WebSocket Gateway initialized at namespace /messaging');
+    this.logger.log(
+      'Messaging WebSocket Gateway initialized at namespace /messaging',
+    );
   }
 
-  /**
-   * Parse Cookie header safely
-   */
   private parseCookies(cookieHeader?: string): Record<string, string> {
     const result: Record<string, string> = {};
     if (!cookieHeader) return result;
@@ -74,17 +116,61 @@ export class MessagingGateway
     return result;
   }
 
-  /**
-   * Helper to check if a user is currently connected to WebSocket
-   */
+  private isUuid(value: unknown): value is string {
+    return typeof value === 'string' && UUID_REGEX.test(value);
+  }
+
+  private checkRateLimit(userId: string): boolean {
+    const now = Date.now();
+    const cutoff = now - RATE_LIMIT_WINDOW_MS;
+    const existing = this.userMessageTimestamps.get(userId) ?? [];
+    const recent = existing.filter((ts) => ts > cutoff);
+
+    if (recent.length >= RATE_LIMIT_MAX_MESSAGES) {
+      this.userMessageTimestamps.set(userId, recent);
+      return false;
+    }
+
+    recent.push(now);
+    this.userMessageTimestamps.set(userId, recent);
+
+    // Periodic eviction to prevent unbounded growth
+    if (this.userMessageTimestamps.size > 5000) {
+      for (const [key, timestamps] of this.userMessageTimestamps.entries()) {
+        const filtered = timestamps.filter((ts) => ts > cutoff);
+        if (filtered.length === 0) {
+          this.userMessageTimestamps.delete(key);
+        }
+      }
+    }
+
+    return true;
+  }
+
+  private pruneOfflineEmailCache(now: number): void {
+    if (this.lastOfflineEmailSent.size < MAX_OFFLINE_EMAIL_CACHE_SIZE) {
+      return;
+    }
+
+    for (const [key, ts] of this.lastOfflineEmailSent.entries()) {
+      if (now - ts >= OFFLINE_EMAIL_COOLDOWN_MS) {
+        this.lastOfflineEmailSent.delete(key);
+      }
+    }
+
+    // If still above cap, evict oldest entries (Map preserves insertion order)
+    while (this.lastOfflineEmailSent.size >= MAX_OFFLINE_EMAIL_CACHE_SIZE) {
+      const oldestKey = this.lastOfflineEmailSent.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.lastOfflineEmailSent.delete(oldestKey);
+    }
+  }
+
   isUserOnline(userId: string): boolean {
     const sockets = this.onlineUsers.get(userId);
     return Boolean(sockets && sockets.size > 0);
   }
 
-  /**
-   * Handle incoming socket connection and JWT handshake
-   */
   async handleConnection(client: Socket) {
     try {
       let token: string | undefined;
@@ -106,14 +192,19 @@ export class MessagingGateway
       }
 
       if (!token) {
-        this.logger.warn(`Client connection rejected: No token provided (${client.id})`);
+        this.logger.warn(
+          `Client connection rejected: No token provided (${client.id})`,
+        );
         client.emit('error', { message: 'Authentication required' });
         client.disconnect(true);
         return;
       }
 
-      const secret =
-        this.configService.get<string>('jwt.secret') ?? 'super-secret-key';
+      const secret = this.configService.get<string>('jwt.secret');
+      if (!secret) {
+        this.logger.error('JWT_SECRET is not configured for WebSocket gateway');
+        throw new Error('Server authentication configuration error');
+      }
 
       const payload = await this.jwtService.verifyAsync(token, { secret });
       if (!payload?.sub) {
@@ -134,13 +225,11 @@ export class MessagingGateway
 
       client.data.user = user;
 
-      // Track socket connection
       if (!this.onlineUsers.has(user.userId)) {
         this.onlineUsers.set(user.userId, new Set());
       }
       this.onlineUsers.get(user.userId)!.add(client.id);
 
-      // Join user-specific room for private notifications
       await client.join(`user:${user.userId}`);
       this.logger.log(
         `Socket connected: ${client.id} (User: ${user.userId}, Email: ${user.email})`,
@@ -168,11 +257,8 @@ export class MessagingGateway
     this.logger.log(`Socket disconnected: ${client.id}`);
   }
 
-  /**
-   * Join conversation room
-   */
+  // ── Join conversation ────────────────────────────────────────────────────
   @SubscribeMessage('join_conversation')
-  @SubscribeMessage('conversation:join')
   async handleJoinConversation(
     @ConnectedSocket() client: Socket,
     @MessageBody() data: { conversationId: string },
@@ -180,6 +266,10 @@ export class MessagingGateway
     const user: SocketUser | undefined = client.data.user;
     if (!user) {
       return { status: 'error', message: 'Unauthorized' };
+    }
+
+    if (!data || !this.isUuid(data.conversationId)) {
+      return { status: 'error', message: 'Invalid conversationId' };
     }
 
     try {
@@ -199,24 +289,37 @@ export class MessagingGateway
     }
   }
 
-  /**
-   * Leave conversation room
-   */
+  @SubscribeMessage('conversation:join')
+  handleJoinConversationAlias(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { conversationId: string },
+  ) {
+    return this.handleJoinConversation(client, data);
+  }
+
+  // ── Leave conversation ───────────────────────────────────────────────────
   @SubscribeMessage('leave_conversation')
-  @SubscribeMessage('conversation:leave')
   async handleLeaveConversation(
     @ConnectedSocket() client: Socket,
     @MessageBody() data: { conversationId: string },
   ) {
+    if (!data || !this.isUuid(data.conversationId)) {
+      return { status: 'error', message: 'Invalid conversationId' };
+    }
     await client.leave(`conversation:${data.conversationId}`);
     return { status: 'left', conversationId: data.conversationId };
   }
 
-  /**
-   * Send a real-time message with optional attachments via WebSocket
-   */
+  @SubscribeMessage('conversation:leave')
+  handleLeaveConversationAlias(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { conversationId: string },
+  ) {
+    return this.handleLeaveConversation(client, data);
+  }
+
+  // ── Send message ─────────────────────────────────────────────────────────
   @SubscribeMessage('send_message')
-  @SubscribeMessage('message:send')
   async handleSendMessage(
     @ConnectedSocket() client: Socket,
     @MessageBody()
@@ -231,6 +334,42 @@ export class MessagingGateway
       return { status: 'error', message: 'Unauthorized' };
     }
 
+    if (!data || !this.isUuid(data.conversationId)) {
+      return { status: 'error', message: 'Invalid conversationId' };
+    }
+
+    if (data.content !== undefined) {
+      if (typeof data.content !== 'string') {
+        return { status: 'error', message: 'Message content must be a string' };
+      }
+      if (data.content.length > MAX_MESSAGE_CONTENT_LENGTH) {
+        return {
+          status: 'error',
+          message: `Message content exceeds maximum length of ${MAX_MESSAGE_CONTENT_LENGTH} characters`,
+        };
+      }
+    }
+
+    if (data.attachmentIds !== undefined) {
+      if (
+        !Array.isArray(data.attachmentIds) ||
+        data.attachmentIds.length > MAX_ATTACHMENTS_PER_MESSAGE ||
+        !data.attachmentIds.every((id) => this.isUuid(id))
+      ) {
+        return {
+          status: 'error',
+          message: `attachmentIds must be an array of at most ${MAX_ATTACHMENTS_PER_MESSAGE} valid UUIDs`,
+        };
+      }
+    }
+
+    if (!this.checkRateLimit(user.userId)) {
+      return {
+        status: 'error',
+        message: 'Rate limit exceeded. Please slow down.',
+      };
+    }
+
     try {
       const { message, recipientId, recipientUser } =
         await this.messagesService.createMessage(
@@ -240,7 +379,6 @@ export class MessagingGateway
           data.attachmentIds,
         );
 
-      // Broadcast to all clients in the conversation room & recipient alerts
       await this.broadcastNewMessage(
         data.conversationId,
         message,
@@ -254,17 +392,27 @@ export class MessagingGateway
     }
   }
 
-  /**
-   * Typing indicator start
-   */
+  @SubscribeMessage('message:send')
+  handleSendMessageAlias(
+    @ConnectedSocket() client: Socket,
+    @MessageBody()
+    data: {
+      conversationId: string;
+      content?: string;
+      attachmentIds?: string[];
+    },
+  ) {
+    return this.handleSendMessage(client, data);
+  }
+
+  // ── Typing indicators ────────────────────────────────────────────────────
   @SubscribeMessage('typing_start')
-  @SubscribeMessage('typing:start')
   async handleTypingStart(
     @ConnectedSocket() client: Socket,
     @MessageBody() data: { conversationId: string },
   ) {
     const user: SocketUser | undefined = client.data.user;
-    if (!user || !data?.conversationId) return;
+    if (!user || !data || !this.isUuid(data.conversationId)) return;
     if (!client.rooms.has(`conversation:${data.conversationId}`)) return;
 
     client.to(`conversation:${data.conversationId}`).emit('typing_indicator', {
@@ -274,17 +422,21 @@ export class MessagingGateway
     });
   }
 
-  /**
-   * Typing indicator stop
-   */
+  @SubscribeMessage('typing:start')
+  handleTypingStartAlias(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { conversationId: string },
+  ) {
+    return this.handleTypingStart(client, data);
+  }
+
   @SubscribeMessage('typing_stop')
-  @SubscribeMessage('typing:stop')
   async handleTypingStop(
     @ConnectedSocket() client: Socket,
     @MessageBody() data: { conversationId: string },
   ) {
     const user: SocketUser | undefined = client.data.user;
-    if (!user || !data?.conversationId) return;
+    if (!user || !data || !this.isUuid(data.conversationId)) return;
     if (!client.rooms.has(`conversation:${data.conversationId}`)) return;
 
     client.to(`conversation:${data.conversationId}`).emit('typing_indicator', {
@@ -294,17 +446,39 @@ export class MessagingGateway
     });
   }
 
-  /**
-   * Mark messages as read
-   */
+  @SubscribeMessage('typing:stop')
+  handleTypingStopAlias(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { conversationId: string },
+  ) {
+    return this.handleTypingStop(client, data);
+  }
+
+  // ── Mark messages as read ────────────────────────────────────────────────
   @SubscribeMessage('mark_as_read')
-  @SubscribeMessage('message:read')
   async handleMarkAsRead(
     @ConnectedSocket() client: Socket,
     @MessageBody() data: { conversationId: string; messageIds?: string[] },
   ) {
     const user: SocketUser | undefined = client.data.user;
-    if (!user) return;
+    if (!user) return { status: 'error', message: 'Unauthorized' };
+
+    if (!data || !this.isUuid(data.conversationId)) {
+      return { status: 'error', message: 'Invalid conversationId' };
+    }
+
+    if (data.messageIds !== undefined) {
+      if (
+        !Array.isArray(data.messageIds) ||
+        data.messageIds.length > MAX_MARK_READ_IDS ||
+        !data.messageIds.every((id) => this.isUuid(id))
+      ) {
+        return {
+          status: 'error',
+          message: `messageIds must be an array of at most ${MAX_MARK_READ_IDS} valid UUIDs`,
+        };
+      }
+    }
 
     try {
       const { count } = await this.messagesService.markAsRead(
@@ -315,16 +489,30 @@ export class MessagingGateway
 
       this.broadcastMessagesRead(data.conversationId, user.userId);
 
-      // Also update reader's unread count
       const newUnread = await this.messagesService.getUnreadCount(user.userId);
-      this.server.to(`user:${user.userId}`).emit('unread_count_updated', {
-        unreadCount: newUnread,
-      });
+      this.emitUnreadCountUpdated(user.userId, newUnread);
 
       return { status: 'ok', count };
     } catch (err: any) {
       return { status: 'error', message: err.message };
     }
+  }
+
+  @SubscribeMessage('message:read')
+  handleMarkAsReadAlias(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { conversationId: string; messageIds?: string[] },
+  ) {
+    return this.handleMarkAsRead(client, data);
+  }
+
+  /**
+   * Emit unread_count_updated to a specific user's room
+   */
+  emitUnreadCountUpdated(userId: string, unreadCount: number) {
+    this.server
+      ?.to(`user:${userId}`)
+      .emit('unread_count_updated', { unreadCount });
   }
 
   /**
@@ -336,26 +524,22 @@ export class MessagingGateway
     recipientId: string,
     recipientUser?: any,
   ) {
-    // 1. Emit to conversation room (matches both event name conventions)
     this.server
       .to(`conversation:${conversationId}`)
       .emit('message_received', message);
-    this.server.to(`conversation:${conversationId}`).emit('message:new', message);
+    this.server
+      .to(`conversation:${conversationId}`)
+      .emit('message:new', message);
 
-    // 2. Emit unread/preview update to recipient's personal user room
     this.server.to(`user:${recipientId}`).emit('conversation_updated', {
       conversationId,
       lastMessage: message,
     });
 
-    // 3. Update recipient's total unread count
     void this.messagesService.getUnreadCount(recipientId).then((count) => {
-      this.server.to(`user:${recipientId}`).emit('unread_count_updated', {
-        unreadCount: count,
-      });
+      this.emitUnreadCountUpdated(recipientId, count);
     });
 
-    // 4. Check if recipient is actively inside this conversation room
     const room = this.server?.sockets?.adapter?.rooms?.get(
       `conversation:${conversationId}`,
     );
@@ -371,7 +555,6 @@ export class MessagingGateway
       }
     }
 
-    // 5. If recipient is not active in this chat room, create an In-App notification asynchronously (non-blocking)
     if (!isRecipientInConversation) {
       void (async () => {
         try {
@@ -381,11 +564,12 @@ export class MessagingGateway
             title: `New message from ${message.sender.name}`,
             message:
               message.content ||
-              (message.attachments.length > 0 ? 'Sent an attachment' : 'New message'),
+              (message.attachments.length > 0
+                ? 'Sent an attachment'
+                : 'New message'),
             data: { conversationId, messageId: message.id },
           });
 
-          // Real-time notification badge alert to recipient
           this.server.to(`user:${recipientId}`).emit('notification:new', notif);
         } catch (err: any) {
           this.logger.error(
@@ -395,15 +579,14 @@ export class MessagingGateway
       })();
     }
 
-    // 6. If recipient is completely OFFLINE, dispatch an email alert (debounced by 5 min)
     const isOnline = this.isUserOnline(recipientId);
     if (!isOnline && recipientUser?.email) {
       const debounceKey = `${recipientId}:${conversationId}`;
       const now = Date.now();
       const lastSent = this.lastOfflineEmailSent.get(debounceKey) || 0;
-      const cooldownMs = 5 * 60 * 1000; // 5 minutes
 
-      if (now - lastSent >= cooldownMs) {
+      if (now - lastSent >= OFFLINE_EMAIL_COOLDOWN_MS) {
+        this.pruneOfflineEmailCache(now);
         this.lastOfflineEmailSent.set(debounceKey, now);
 
         const recipientName =

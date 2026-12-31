@@ -211,7 +211,21 @@ export class MessagesService {
     const hasAttachments = attachmentIds && attachmentIds.length > 0;
 
     if (!trimmed && !hasAttachments) {
-      throw new BadRequestException('Message must contain text content or an attachment');
+      throw new BadRequestException(
+        'Message must contain text content or an attachment',
+      );
+    }
+
+    if (trimmed.length > 5000) {
+      throw new BadRequestException(
+        'Message content cannot exceed 5000 characters',
+      );
+    }
+
+    if (attachmentIds && attachmentIds.length > 10) {
+      throw new BadRequestException(
+        'Cannot attach more than 10 files to a single message',
+      );
     }
 
     const { recipientId, recipient } = await this.validateMembership(
@@ -219,7 +233,8 @@ export class MessagesService {
       conversationId,
     );
 
-    const messageContent = trimmed || (hasAttachments ? 'Sent an attachment' : '');
+    const messageContent =
+      trimmed || (hasAttachments ? 'Sent an attachment' : '');
 
     let created: any;
 
@@ -282,7 +297,11 @@ export class MessagesService {
         });
 
         await tx.messageAttachment.updateMany({
-          where: { id: { in: attachmentIds }, messageId: null },
+          where: {
+            id: { in: attachmentIds },
+            uploadedById: userId,
+            messageId: null,
+          },
           data: { messageId: createdMsg.id },
         });
 
