@@ -378,4 +378,32 @@ export class DomainNotificationsListener {
       );
     }
   }
+
+  @OnEvent('mentorship.goal.assigned')
+  async handleMentorshipGoalAssigned(payload: {
+    mentorshipId: string;
+    goalId: string;
+    menteeId: string;
+    mentorName?: string;
+    goalTitle: string;
+  }) {
+    try {
+      const mentorName = payload.mentorName || 'Your mentor';
+      await this.inAppService.create({
+        userId: payload.menteeId,
+        type: NotificationType.SYSTEM,
+        title: 'New Learning Goal Assigned',
+        message: `${mentorName} added a new learning goal for you: "${payload.goalTitle}"`,
+        data: {
+          mentorshipId: payload.mentorshipId,
+          goalId: payload.goalId,
+          action: 'VIEW_GOALS',
+        },
+      });
+    } catch (err: any) {
+      this.logger.error(
+        `Failed to create mentorship goal assigned notification: ${err?.message}`,
+      );
+    }
+  }
 }

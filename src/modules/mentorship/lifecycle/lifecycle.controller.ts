@@ -1,5 +1,6 @@
 import {
   Controller,
+  Delete,
   Get,
   Patch,
   Post,
@@ -25,6 +26,7 @@ import {
   ActivateMentorshipDto,
   CancelMentorshipDto,
   CompleteMentorshipDto,
+  CreateMentorshipGoalDto,
   PauseMentorshipDto,
   UpdateMenteeGoalsDto,
 } from './dto/mentorship-actions.dto';
@@ -51,6 +53,20 @@ export class LifecycleController {
   @ApiResponse({ status: 200, description: 'Mentorships retrieved' })
   getMentorMentorships(@CurrentUser() user: CurrentUserPayload) {
     return this.lifecycleService.getMentorMentorships(user.userId);
+  }
+
+  @Get('mentorships/goals/mine')
+  @Roles(Role.MENTEE, Role.MENTOR)
+  @ApiOperation({
+    summary: 'List mentor-assigned learning goals grouped by mentorship',
+  })
+  @ApiBearerAuth('access-token')
+  @ApiResponse({
+    status: 200,
+    description: 'Assigned learning goals retrieved',
+  })
+  getMyAssignedGoals(@CurrentUser() user: CurrentUserPayload) {
+    return this.lifecycleService.getMyAssignedGoals(user.userId);
   }
 
   @Get('mentorships/:id')
@@ -148,6 +164,59 @@ export class LifecycleController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.lifecycleService.resumeMentorship(id, user.userId);
+  }
+
+  @Get('mentorships/:id/goals')
+  @ApiOperation({ summary: 'List learning goals for a specific mentorship' })
+  @ApiBearerAuth('access-token')
+  @ApiResponse({ status: 200, description: 'Mentorship goals retrieved' })
+  @ApiResponse({ status: 404, description: 'Mentorship not found' })
+  getMentorshipGoals(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.lifecycleService.getMentorshipGoals(id, user.userId);
+  }
+
+  @Post('mentorships/:id/goals')
+  @Roles(Role.MENTOR)
+  @ApiOperation({ summary: 'Mentor adds a learning goal for a mentorship' })
+  @ApiBearerAuth('access-token')
+  @ApiResponse({ status: 201, description: 'Learning goal created' })
+  @ApiResponse({ status: 404, description: 'Mentorship not found' })
+  addMentorshipGoal(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: CreateMentorshipGoalDto,
+  ) {
+    return this.lifecycleService.addMentorshipGoal(id, user.userId, dto);
+  }
+
+  @Patch('mentorships/:id/goals/:goalId/toggle')
+  @ApiOperation({ summary: 'Toggle completion state of a mentorship goal' })
+  @ApiBearerAuth('access-token')
+  @ApiResponse({ status: 200, description: 'Learning goal toggled' })
+  @ApiResponse({ status: 404, description: 'Mentorship or goal not found' })
+  toggleMentorshipGoal(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('goalId', ParseUUIDPipe) goalId: string,
+  ) {
+    return this.lifecycleService.toggleMentorshipGoal(id, goalId, user.userId);
+  }
+
+  @Delete('mentorships/:id/goals/:goalId')
+  @Roles(Role.MENTOR)
+  @ApiOperation({ summary: 'Mentor deletes a mentorship learning goal' })
+  @ApiBearerAuth('access-token')
+  @ApiResponse({ status: 200, description: 'Learning goal deleted' })
+  @ApiResponse({ status: 404, description: 'Mentorship or goal not found' })
+  deleteMentorshipGoal(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('goalId', ParseUUIDPipe) goalId: string,
+  ) {
+    return this.lifecycleService.deleteMentorshipGoal(id, goalId, user.userId);
   }
 
   @Patch('mentorships/:id/goals')

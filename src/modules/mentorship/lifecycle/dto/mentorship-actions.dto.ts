@@ -1,4 +1,22 @@
-import { IsString, IsOptional, IsArray } from 'class-validator';
+import {
+  IsString,
+  IsOptional,
+  IsArray,
+  IsNotEmpty,
+  MaxLength,
+} from 'class-validator';
+
+export class CreateMentorshipGoalDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(255)
+  title: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  description?: string;
+}
 
 export class UpdateMenteeGoalsDto {
   @IsArray()

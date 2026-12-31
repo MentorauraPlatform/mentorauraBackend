@@ -14,8 +14,15 @@ import {
   NotificationType,
 } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
+import { CreateMentorshipGoalDto } from './dto/mentorship-actions.dto';
 
 type MentorshipRole = 'mentee' | 'mentor';
+
+const GOAL_EDITABLE_STATUSES: MentorshipStatus[] = [
+  MentorshipStatus.INTRO,
+  MentorshipStatus.ACTIVE,
+  MentorshipStatus.PAUSED,
+];
 
 const APPLICATION_EXPIRY_DAYS = 14;
 const UNPAID_INTRO_EXPIRY_DAYS = 30;
@@ -74,6 +81,9 @@ export class LifecycleService {
             createdAt: true,
           },
         },
+        goals: {
+          orderBy: [{ isCompleted: 'asc' }, { createdAt: 'desc' }],
+        },
       },
     });
 
@@ -107,6 +117,9 @@ export class LifecycleService {
             meetingLink: true,
             createdAt: true,
           },
+        },
+        goals: {
+          orderBy: [{ isCompleted: 'asc' }, { createdAt: 'desc' }],
         },
       },
       orderBy: { createdAt: 'desc' },
@@ -146,6 +159,9 @@ export class LifecycleService {
         },
         plan: {
           select: { id: true, title: true, priceAmount: true, currency: true },
+        },
+        goals: {
+          orderBy: [{ isCompleted: 'asc' }, { createdAt: 'desc' }],
         },
       },
       orderBy: { createdAt: 'desc' },
@@ -352,6 +368,220 @@ export class LifecycleService {
     return { data: updated };
   }
 
+  async getMyAssignedGoals(userId: string) {
+    const mentorships = await this.prisma.mentorship.findMany({
+      where: {
+        menteeId: userId,
+        status: {
+          in: [
+            MentorshipStatus.INTRO,
+            MentorshipStatus.ACTIVE,
+            MentorshipStatus.PAUSED,
+            MentorshipStatus.COMPLETED,
+          ],
+        },
+        goals: { some: {} },
+      },
+      include: {
+        mentor: {
+          select: {
+            id: true,
+            slug: true,
+            fullName: true,
+            title: true,
+            company: true,
+          },
+        },
+        plan: {
+          select: { title: true },
+        },
+        goals: {
+          orderBy: [{ isCompleted: 'asc' }, { createdAt: 'desc' }],
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return {
+      data: mentorships.map((m) => ({
+        mentorshipId: m.id,
+        mentorshipStatus: m.status,
+        planTitle: m.plan?.title || 'Mentorship Plan',
+        mentor: m.mentor,
+        goals: m.goals,
+      })),
+    };
+  }
+
+  async getMentorshipGoals(mentorshipId: string, userId: string) {
+    const mentorship = await this.prisma.mentorship.findUnique({
+      where: { id: mentorshipId },
+      include: {
+        mentor: { select: { userId: true } },
+      },
+    });
+
+    if (!mentorship) {
+      throw new NotFoundException('Mentorship not found');
+    }
+
+    if (
+      mentorship.menteeId !== userId &&
+      mentorship.mentor?.userId !== userId
+    ) {
+      throw new ForbiddenException(
+        'You are not authorized to view goals for this mentorship',
+      );
+    }
+
+    const goals = await this.prisma.mentorshipGoal.findMany({
+      where: { mentorshipId },
+      orderBy: [{ isCompleted: 'asc' }, { createdAt: 'desc' }],
+    });
+
+    return { data: goals };
+  }
+
+  async addMentorshipGoal(
+    mentorshipId: string,
+    userId: string,
+    dto: CreateMentorshipGoalDto,
+  ) {
+    const mentorship = await this.prisma.mentorship.findUnique({
+      where: { id: mentorshipId },
+      include: {
+        mentor: { select: { id: true, userId: true, fullName: true } },
+      },
+    });
+
+    if (!mentorship) {
+      throw new NotFoundException('Mentorship not found');
+    }
+
+    if (mentorship.mentor?.userId !== userId) {
+      throw new ForbiddenException(
+        'You are not authorized to add learning goals to this mentorship',
+      );
+    }
+
+    if (!GOAL_EDITABLE_STATUSES.includes(mentorship.status)) {
+      throw new BadRequestException(
+        `Cannot add learning goals for a mentorship with status '${mentorship.status}'.`,
+      );
+    }
+
+    const title = typeof dto.title === 'string' ? dto.title.trim() : '';
+    if (!title) {
+      throw new BadRequestException('Learning goal title cannot be empty');
+    }
+
+    const trimmedDescription =
+      typeof dto.description === 'string' ? dto.description.trim() : '';
+    const description = trimmedDescription || null;
+
+    const created = await this.prisma.mentorshipGoal.create({
+      data: {
+        mentorshipId,
+        mentorId: mentorship.mentorId,
+        menteeId: mentorship.menteeId,
+        title,
+        description,
+      },
+    });
+
+    this.eventEmitter.emit('mentorship.goal.assigned', {
+      mentorshipId,
+      goalId: created.id,
+      menteeId: mentorship.menteeId,
+      mentorName: mentorship.mentor.fullName,
+      goalTitle: created.title,
+    });
+
+    return { data: created };
+  }
+
+  async toggleMentorshipGoal(
+    mentorshipId: string,
+    goalId: string,
+    userId: string,
+  ) {
+    const mentorship = await this.prisma.mentorship.findUnique({
+      where: { id: mentorshipId },
+      include: {
+        mentor: { select: { userId: true } },
+      },
+    });
+
+    if (!mentorship) {
+      throw new NotFoundException('Mentorship not found');
+    }
+
+    if (
+      mentorship.menteeId !== userId &&
+      mentorship.mentor?.userId !== userId
+    ) {
+      throw new ForbiddenException(
+        'You are not authorized to update goals for this mentorship',
+      );
+    }
+
+    const goal = await this.prisma.mentorshipGoal.findUnique({
+      where: { id: goalId },
+    });
+
+    if (!goal || goal.mentorshipId !== mentorshipId) {
+      throw new NotFoundException('Learning goal not found');
+    }
+
+    const nextIsCompleted = !goal.isCompleted;
+    const updated = await this.prisma.mentorshipGoal.update({
+      where: { id: goalId },
+      data: {
+        isCompleted: nextIsCompleted,
+        completedAt: nextIsCompleted ? new Date() : null,
+      },
+    });
+
+    return { data: updated };
+  }
+
+  async deleteMentorshipGoal(
+    mentorshipId: string,
+    goalId: string,
+    userId: string,
+  ) {
+    const mentorship = await this.prisma.mentorship.findUnique({
+      where: { id: mentorshipId },
+      include: {
+        mentor: { select: { userId: true } },
+      },
+    });
+
+    if (!mentorship) {
+      throw new NotFoundException('Mentorship not found');
+    }
+
+    if (mentorship.mentor?.userId !== userId) {
+      throw new ForbiddenException(
+        'You are not authorized to delete learning goals for this mentorship',
+      );
+    }
+
+    const goal = await this.prisma.mentorshipGoal.findUnique({
+      where: { id: goalId },
+    });
+
+    if (!goal || goal.mentorshipId !== mentorshipId) {
+      throw new NotFoundException('Learning goal not found');
+    }
+
+    await this.prisma.mentorshipGoal.delete({
+      where: { id: goalId },
+    });
+
+    return { message: 'Learning goal deleted' };
+  }
+
   async updateMenteeGoals(
     mentorshipId: string,
     userId: string,
@@ -362,11 +592,7 @@ export class LifecycleService {
     const mentorship = await this.prisma.mentorship.findUnique({
       where: { id: mentorshipId },
       include: {
-        mentee: {
-          include: {
-            menteeProfile: true,
-          },
-        },
+        mentor: { select: { fullName: true } },
       },
     });
 
@@ -380,48 +606,76 @@ export class LifecycleService {
       );
     }
 
-    if (mentorship.status !== 'ACTIVE') {
+    if (!GOAL_EDITABLE_STATUSES.includes(mentorship.status)) {
       throw new BadRequestException(
-        `Cannot update learning goals for a mentorship with status '${mentorship.status}'. Only ACTIVE mentorships allow goal updates.`,
+        `Cannot update learning goals for a mentorship with status '${mentorship.status}'.`,
       );
     }
 
-    if (!mentorship.mentee.menteeProfile) {
-      throw new NotFoundException('Mentee profile not found');
-    }
-
-    const cleanedGoals = (goals || [])
-      .map((g) => (typeof g === 'string' ? g.trim() : ''))
-      .filter(Boolean);
-
-    // Keep only completedGoals that still exist in cleanedGoals
-    const currentCompleted =
-      mentorship.mentee.menteeProfile.completedGoals || [];
-    const updatedCompleted = currentCompleted.filter((g) =>
-      cleanedGoals.includes(g),
+    const cleanedGoals = Array.from(
+      new Set(
+        (goals || [])
+          .map((g) => (typeof g === 'string' ? g.trim() : ''))
+          .filter(Boolean),
+      ),
     );
 
-    const updatedProfile = await this.prisma.menteeProfile.update({
-      where: { id: mentorship.mentee.menteeProfile.id },
-      data: {
-        goals: cleanedGoals,
-        completedGoals: updatedCompleted,
-      },
+    const existingGoals = await this.prisma.mentorshipGoal.findMany({
+      where: { mentorshipId },
     });
+
+    const cleanedSet = new Set(cleanedGoals);
+    const existingTitleSet = new Set(existingGoals.map((g) => g.title));
+
+    const toDeleteIds = existingGoals
+      .filter((g) => !cleanedSet.has(g.title))
+      .map((g) => g.id);
+
+    const toCreateTitles = cleanedGoals.filter(
+      (title) => !existingTitleSet.has(title),
+    );
+
+    if (toDeleteIds.length > 0) {
+      await this.prisma.mentorshipGoal.deleteMany({
+        where: { id: { in: toDeleteIds } },
+      });
+    }
+
+    if (toCreateTitles.length > 0) {
+      await this.prisma.mentorshipGoal.createMany({
+        data: toCreateTitles.map((title) => ({
+          mentorshipId,
+          mentorId: mentorship.mentorId,
+          menteeId: mentorship.menteeId,
+          title,
+        })),
+      });
+    }
+
+    const updatedGoals = await this.prisma.mentorshipGoal.findMany({
+      where: { mentorshipId },
+      orderBy: [{ isCompleted: 'asc' }, { createdAt: 'desc' }],
+    });
+
+    const goalTitles = updatedGoals.map((g) => g.title);
+    const completedGoalTitles = updatedGoals
+      .filter((g) => g.isCompleted)
+      .map((g) => g.title);
 
     this.eventEmitter.emit('mentorship.goals.updated', {
       mentorshipId: mentorship.id,
       mentorId: mentorship.mentorId,
       menteeId: mentorship.menteeId,
-      goals: updatedProfile.goals,
-      completedGoals: updatedProfile.completedGoals,
+      goals: goalTitles,
+      completedGoals: completedGoalTitles,
     });
 
     return {
       message: 'Learning goals successfully updated for mentee',
       data: {
-        goals: updatedProfile.goals,
-        completedGoals: updatedProfile.completedGoals,
+        goals: goalTitles,
+        completedGoals: completedGoalTitles,
+        items: updatedGoals,
       },
     };
   }

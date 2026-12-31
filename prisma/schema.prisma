@@ -187,6 +187,7 @@ model User {
   targetDisputes              Dispute[]      @relation("TargetDisputes")
   moderationReports           ModerationReport[] @relation("UserReports")
   notifications               Notification[]
+  assignedGoals               MentorshipGoal[] @relation("MenteeAssignedGoals")
 
   @@index([emailVerificationToken], map: "idx_users_email_verification_token")
   @@index([invitationToken], map: "idx_users_invitation_token")
@@ -268,6 +269,7 @@ model MentorProfile {
   blackoutDates    BlackoutDate[]
   bookings         Booking[]        @relation("MentorBookings")
   payouts          Payout[]
+  assignedGoals    MentorshipGoal[]
 
   @@index([isVerified, onboardingStatus], map: "idx_mentor_profiles_verified_status")
   @@index([ratingAvg], map: "idx_mentor_profiles_rating_avg")
@@ -333,6 +335,7 @@ model Mentorship {
   bookings  Booking[]
   conversation Conversation?
   disputes  Dispute[]
+  goals     MentorshipGoal[]
 
   @@index([menteeId], map: "idx_mentorships_mentee")
   @@index([mentorId], map: "idx_mentorships_mentor")
@@ -622,5 +625,27 @@ model Notification {
   @@index([userId, isRead])
   @@index([userId, createdAt])
   @@map("notifications")
+}
+
+model MentorshipGoal {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  mentorshipId String        @map("mentorship_id") @db.Uuid
+  mentorId     String        @map("mentor_id") @db.Uuid
+  menteeId     String        @map("mentee_id") @db.Uuid
+  title        String        @db.VarChar(255)
+  description  String?       @db.Text
+  isCompleted  Boolean       @default(false) @map("is_completed")
+  completedAt  DateTime?     @map("completed_at") @db.Timestamptz(6)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  mentorship   Mentorship    @relation(fields: [mentorshipId], references: [id], onDelete: Cascade)
+  mentor       MentorProfile @relation(fields: [mentorId], references: [id], onDelete: Cascade)
+  mentee       User          @relation("MenteeAssignedGoals", fields: [menteeId], references: [id], onDelete: Cascade)
+
+  @@index([mentorshipId], map: "idx_mentorship_goals_mentorship")
+  @@index([menteeId], map: "idx_mentorship_goals_mentee")
+  @@index([mentorId], map: "idx_mentorship_goals_mentor")
+  @@map("mentorship_goals")
 }
 

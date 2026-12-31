@@ -9,7 +9,11 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { LifecycleService } from './lifecycle.service';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 
 describe('LifecycleService', () => {
   let service: LifecycleService;
@@ -30,6 +34,15 @@ describe('LifecycleService', () => {
     mentorshipApplication: {
       findMany: jest.fn(),
       updateMany: jest.fn(),
+    },
+    mentorshipGoal: {
+      findMany: jest.fn(),
+      findUnique: jest.fn(),
+      create: jest.fn(),
+      createMany: jest.fn(),
+      update: jest.fn(),
+      delete: jest.fn(),
+      deleteMany: jest.fn(),
     },
     notification: {
       create: jest.fn(),
@@ -419,6 +432,343 @@ describe('LifecycleService', () => {
             cancelledBy: 'system',
           }),
         );
+      });
+    });
+  });
+
+  describe('Mentorship Learning Goals', () => {
+    describe('addMentorshipGoal', () => {
+      it('creates a trimmed goal, emits mentorship.goal.assigned, and returns the created goal', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentorId: 'mentor-prof-1',
+          status: 'ACTIVE',
+          mentor: {
+            id: 'mentor-prof-1',
+            userId: 'user-mentor-1',
+            fullName: 'Dr. Jane Mentor',
+          },
+        });
+        const createdGoal = {
+          id: 'goal-1',
+          mentorshipId: 'm-1',
+          mentorId: 'mentor-prof-1',
+          menteeId: 'user-mentee-1',
+          title: 'Build a NestJS API',
+          description: 'Cover auth and testing',
+          isCompleted: false,
+          completedAt: null,
+        };
+        mockPrisma.mentorshipGoal.create.mockResolvedValue(createdGoal);
+
+        const result = await service.addMentorshipGoal('m-1', 'user-mentor-1', {
+          title: '  Build a NestJS API  ',
+          description: '  Cover auth and testing  ',
+        });
+
+        expect(mockPrisma.mentorshipGoal.create).toHaveBeenCalledWith({
+          data: {
+            mentorshipId: 'm-1',
+            mentorId: 'mentor-prof-1',
+            menteeId: 'user-mentee-1',
+            title: 'Build a NestJS API',
+            description: 'Cover auth and testing',
+          },
+        });
+        expect(eventEmitter.emit).toHaveBeenCalledWith(
+          'mentorship.goal.assigned',
+          {
+            mentorshipId: 'm-1',
+            goalId: 'goal-1',
+            menteeId: 'user-mentee-1',
+            mentorName: 'Dr. Jane Mentor',
+            goalTitle: 'Build a NestJS API',
+          },
+        );
+        expect(result).toEqual({ data: createdGoal });
+      });
+
+      it('rejects adding a goal when caller is not the assigned mentor', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentorId: 'mentor-prof-1',
+          status: 'ACTIVE',
+          mentor: {
+            id: 'mentor-prof-1',
+            userId: 'user-mentor-1',
+            fullName: 'Dr. Jane Mentor',
+          },
+        });
+
+        await expect(
+          service.addMentorshipGoal('m-1', 'user-other-mentor', {
+            title: 'Unauthorized goal',
+          }),
+        ).rejects.toThrow(ForbiddenException);
+        expect(mockPrisma.mentorshipGoal.create).not.toHaveBeenCalled();
+      });
+
+      it('rejects adding a goal to a CANCELLED mentorship', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentorId: 'mentor-prof-1',
+          status: 'CANCELLED',
+          mentor: {
+            id: 'mentor-prof-1',
+            userId: 'user-mentor-1',
+            fullName: 'Dr. Jane Mentor',
+          },
+        });
+
+        await expect(
+          service.addMentorshipGoal('m-1', 'user-mentor-1', {
+            title: 'Should fail',
+          }),
+        ).rejects.toThrow(BadRequestException);
+        expect(mockPrisma.mentorshipGoal.create).not.toHaveBeenCalled();
+      });
+
+      it('rejects adding a goal to a COMPLETED mentorship', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentorId: 'mentor-prof-1',
+          status: 'COMPLETED',
+          mentor: {
+            id: 'mentor-prof-1',
+            userId: 'user-mentor-1',
+            fullName: 'Dr. Jane Mentor',
+          },
+        });
+
+        await expect(
+          service.addMentorshipGoal('m-1', 'user-mentor-1', {
+            title: 'Should fail',
+          }),
+        ).rejects.toThrow(BadRequestException);
+      });
+
+      it('rejects empty whitespace-only title', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentorId: 'mentor-prof-1',
+          status: 'INTRO',
+          mentor: {
+            id: 'mentor-prof-1',
+            userId: 'user-mentor-1',
+            fullName: 'Dr. Jane Mentor',
+          },
+        });
+
+        await expect(
+          service.addMentorshipGoal('m-1', 'user-mentor-1', {
+            title: '   ',
+          }),
+        ).rejects.toThrow(BadRequestException);
+      });
+    });
+
+    describe('toggleMentorshipGoal', () => {
+      it('allows mentee to mark an incomplete goal as completed', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentor: { userId: 'user-mentor-1' },
+        });
+        mockPrisma.mentorshipGoal.findUnique.mockResolvedValue({
+          id: 'goal-1',
+          mentorshipId: 'm-1',
+          isCompleted: false,
+          completedAt: null,
+        });
+        mockPrisma.mentorshipGoal.update.mockResolvedValue({
+          id: 'goal-1',
+          mentorshipId: 'm-1',
+          isCompleted: true,
+          completedAt: new Date(),
+        });
+
+        const result = await service.toggleMentorshipGoal(
+          'm-1',
+          'goal-1',
+          'user-mentee-1',
+        );
+
+        expect(mockPrisma.mentorshipGoal.update).toHaveBeenCalledWith({
+          where: { id: 'goal-1' },
+          data: {
+            isCompleted: true,
+            completedAt: expect.any(Date),
+          },
+        });
+        expect(result.data.isCompleted).toBe(true);
+      });
+
+      it('allows mentor to uncomplete a completed goal', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentor: { userId: 'user-mentor-1' },
+        });
+        mockPrisma.mentorshipGoal.findUnique.mockResolvedValue({
+          id: 'goal-1',
+          mentorshipId: 'm-1',
+          isCompleted: true,
+          completedAt: new Date(),
+        });
+        mockPrisma.mentorshipGoal.update.mockResolvedValue({
+          id: 'goal-1',
+          mentorshipId: 'm-1',
+          isCompleted: false,
+          completedAt: null,
+        });
+
+        const result = await service.toggleMentorshipGoal(
+          'm-1',
+          'goal-1',
+          'user-mentor-1',
+        );
+
+        expect(mockPrisma.mentorshipGoal.update).toHaveBeenCalledWith({
+          where: { id: 'goal-1' },
+          data: {
+            isCompleted: false,
+            completedAt: null,
+          },
+        });
+        expect(result.data.isCompleted).toBe(false);
+      });
+
+      it('rejects toggling a goal for a non-participant', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentor: { userId: 'user-mentor-1' },
+        });
+
+        await expect(
+          service.toggleMentorshipGoal('m-1', 'goal-1', 'user-outsider'),
+        ).rejects.toThrow(ForbiddenException);
+      });
+
+      it('throws NotFoundException when goal belongs to a different mentorship', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentor: { userId: 'user-mentor-1' },
+        });
+        mockPrisma.mentorshipGoal.findUnique.mockResolvedValue({
+          id: 'goal-1',
+          mentorshipId: 'm-other',
+          isCompleted: false,
+        });
+
+        await expect(
+          service.toggleMentorshipGoal('m-1', 'goal-1', 'user-mentee-1'),
+        ).rejects.toThrow(NotFoundException);
+      });
+    });
+
+    describe('deleteMentorshipGoal', () => {
+      it('allows assigned mentor to delete a goal', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentor: { userId: 'user-mentor-1' },
+        });
+        mockPrisma.mentorshipGoal.findUnique.mockResolvedValue({
+          id: 'goal-1',
+          mentorshipId: 'm-1',
+        });
+        mockPrisma.mentorshipGoal.delete.mockResolvedValue({ id: 'goal-1' });
+
+        const result = await service.deleteMentorshipGoal(
+          'm-1',
+          'goal-1',
+          'user-mentor-1',
+        );
+
+        expect(mockPrisma.mentorshipGoal.delete).toHaveBeenCalledWith({
+          where: { id: 'goal-1' },
+        });
+        expect(result).toEqual({ message: 'Learning goal deleted' });
+      });
+
+      it('rejects deletion by another mentor or mentee', async () => {
+        mockPrisma.mentorship.findUnique.mockResolvedValue({
+          id: 'm-1',
+          menteeId: 'user-mentee-1',
+          mentor: { userId: 'user-mentor-1' },
+        });
+
+        await expect(
+          service.deleteMentorshipGoal('m-1', 'goal-1', 'user-mentee-1'),
+        ).rejects.toThrow(ForbiddenException);
+        expect(mockPrisma.mentorshipGoal.delete).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('getMyAssignedGoals', () => {
+      it('returns assigned goals grouped by mentorship for the mentee', async () => {
+        mockPrisma.mentorship.findMany.mockResolvedValue([
+          {
+            id: 'm-1',
+            status: 'ACTIVE',
+            plan: { title: 'Backend Mastery' },
+            mentor: {
+              id: 'mentor-prof-1',
+              slug: 'dr-jane',
+              fullName: 'Dr. Jane',
+              title: 'Staff Engineer',
+              company: 'Acme',
+            },
+            goals: [
+              {
+                id: 'goal-1',
+                title: 'Master Prisma',
+                isCompleted: false,
+              },
+            ],
+          },
+        ]);
+
+        const result = await service.getMyAssignedGoals('user-mentee-1');
+
+        expect(mockPrisma.mentorship.findMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: expect.objectContaining({
+              menteeId: 'user-mentee-1',
+              goals: { some: {} },
+            }),
+          }),
+        );
+        expect(result).toEqual({
+          data: [
+            {
+              mentorshipId: 'm-1',
+              mentorshipStatus: 'ACTIVE',
+              planTitle: 'Backend Mastery',
+              mentor: {
+                id: 'mentor-prof-1',
+                slug: 'dr-jane',
+                fullName: 'Dr. Jane',
+                title: 'Staff Engineer',
+                company: 'Acme',
+              },
+              goals: [
+                {
+                  id: 'goal-1',
+                  title: 'Master Prisma',
+                  isCompleted: false,
+                },
+              ],
+            },
+          ],
+        });
       });
     });
   });

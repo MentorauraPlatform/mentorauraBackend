@@ -140,4 +140,27 @@ describe('DomainNotificationsListener', () => {
       },
     });
   });
+
+  it('creates an in-app notification for the mentee on mentorship.goal.assigned', async () => {
+    await listener.handleMentorshipGoalAssigned({
+      mentorshipId: 'mentorship-1',
+      goalId: 'goal-1',
+      menteeId: 'mentee-user-1',
+      mentorName: 'Dr. Jane Mentor',
+      goalTitle: 'Ship portfolio project',
+    });
+
+    expect(inAppService.create).toHaveBeenCalledWith({
+      userId: 'mentee-user-1',
+      type: NotificationType.SYSTEM,
+      title: 'New Learning Goal Assigned',
+      message:
+        'Dr. Jane Mentor added a new learning goal for you: "Ship portfolio project"',
+      data: {
+        mentorshipId: 'mentorship-1',
+        goalId: 'goal-1',
+        action: 'VIEW_GOALS',
+      },
+    });
+  });
 });
